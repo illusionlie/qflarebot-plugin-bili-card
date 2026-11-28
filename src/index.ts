@@ -1,0 +1,438 @@
+/**
+ * 哔哩哔哩小程序卡片识别。
+ *
+ * 群里、单聊里发出来的 B 站视频卡片，机器人自动认出是哪个视频，回一条能直接点开的网页链接和信息。
+ *
+ * 卡片上拿得到的只有标题（官方渠道不保证给跳转链接，UP 主、时长、播放量连原生卡片里都没有），
+ * 所以主路径是「拿标题去 B 站搜，再严格比对标题」；卡片里碰巧埋了 BV 号、b23 短链或 QQ 中转页时，直接跟过去拿。
+ */
+import { definePlugin } from '@qqbot/sdk'
+import type { EventInput, JsonSchema, PluginContext, Session } from '@qqbot/sdk'
+import { isCardLike, readCard, readQuotedCard, type CardInfo } from './card.js'
+import { findBiliRef, type BiliRef } from './links.js'
+import { pickBest, type MatchMode } from './match.js'
+import { decodeEntities, formatCount, formatDate, formatDuration, normalizeTitle, searchKeywords, stripTags } from './text.js'
+import { BiliClient, BiliError, type ProbeReport, type ProbeStep, type SearchItem, type VideoInfo } from './bilibili.js'
+
+export interface Config {
+  /** card = 只认小程序卡片（默认）；card+link = 聊天里直接贴的 B 站链接、b23 短链、BV 号也认 */
+  scope: 'card' | 'card+link'
+  /** 标题比对的宽严，见 match.ts */
+  match: MatchMode
+  /** 回复里带不带 UP 主、时长、投稿日期、播放量 */
+  detail: boolean
+  /** 引用那条消息再回复 */
+  quote: boolean
+  /** 同一个会话里，同一个视频这么多秒内只回一次；0 = 每次都回 */
+  cooldownSeconds: number
+  /** 认不出来的时候回一句提示（默认沉默） */
+  replyOnMiss: boolean
+  /** 调试：把收到的卡片原始数据回显到聊天里 */
+  debugEcho: boolean
+  /** 可选的 B 站 Cookie 整串，带上 SESSDATA 能明显提高搜索成功率 */
+  cookie: string
+  /** 可选的 User-Agent，留空用实测通过的那串桌面 Chrome */
+  userAgent: string
+}
+
+const defaultConfig: Config = {
+  scope: 'card',
+  match: 'normal',
+  detail: true,
+  quote: true,
+  cooldownSeconds: 60,
+  replyOnMiss: false,
+  debugEcho: false,
+  cookie: '',
+  userAgent: '',
+}
+
+const configSchema: JsonSchema = {
+  type: 'object',
+  properties: {
+    scope: {
+      title: '识别范围',
+      description: '默认只认小程序卡片。选「卡片 + 链接」还会认聊天里直接贴出来的 B 站链接、b23 短链和 BV 号（装了别的链接解析插件的话别开，会重复回复）',
+      oneOf: [
+        { const: 'card', title: '只认小程序卡片' },
+        { const: 'card+link', title: '卡片 + 聊天里的 B 站链接 / BV 号' },
+      ],
+      default: 'card',
+    },
+    match: {
+      title: '标题比对的宽严',
+      description:
+        '卡片上只有标题能用来比对。「对得上截断的标题」表示卡片标题是视频标题的开头时也算命中；' +
+        '「标题相近也算」容易把同系列的不同集认成同一集，不建议开',
+      oneOf: [
+        { const: 'normal', title: '完全一致，或对得上截断的标题' },
+        { const: 'exact', title: '只认完全一致' },
+        { const: 'fuzzy', title: '标题相近也算' },
+      ],
+      default: 'normal',
+    },
+    detail: { type: 'boolean', title: '附带 UP 主 / 时长 / 投稿日期 / 播放量', default: true },
+    quote: {
+      type: 'boolean',
+      title: '引用那条消息再回复',
+      description: '刷屏的时候看得出机器人是在回哪一条；引用发不出去时会自动改成普通回复',
+      default: true,
+    },
+    cooldownSeconds: {
+      type: 'integer',
+      title: '同一个视频多少秒内只回一次',
+      description: '按会话算。几个人接连转发同一张卡片时机器人不会跟着刷屏；0 表示每次都回',
+      default: 60,
+      minimum: 0,
+      maximum: 3600,
+    },
+    replyOnMiss: {
+      type: 'boolean',
+      title: '认不出来时回一句提示',
+      description: '默认沉默。打开后认不出来会回「没认出这个视频」并说明原因，排查问题时用',
+      default: false,
+    },
+    debugEcho: {
+      type: 'boolean',
+      title: '调试：把收到的卡片原始数据回显到聊天里',
+      description: '用来对照真实的卡片数据校准解析（`auth_token` 会隐去）。平时关着，免得刷屏',
+      default: false,
+    },
+    cookie: {
+      type: 'string',
+      title: 'B 站 Cookie（可选）',
+      description: '整串粘贴，带上 `SESSDATA` 能明显提高搜索成功率、还能看到播放量。不填就用匿名身份',
+      format: 'textarea',
+      writeOnly: true,
+    },
+    userAgent: {
+      type: 'string',
+      title: 'User-Agent（可选）',
+      description: '留空用内置的桌面 Chrome UA。B 站风控认的是「像不像浏览器」，别填成 curl 之类的',
+      default: '',
+    },
+  },
+}
+
+/** isolate 级的共享状态：接口客户端（自带缓存）和冷却表。都只是省请求、防刷屏用的，isolate 被回收就没了 */
+const client = new BiliClient()
+const cooldown = new Map<string, number>()
+const COOLDOWN_MAX_ENTRIES = 500
+/** 一次事件里留给搜索的时间。所有插件加起来只有 30 秒，别把额度吃光 */
+const SEARCH_BUDGET_MS = 15_000
+/** QQ 单条消息有长度上限，调试回显按这个切段 */
+const ECHO_CHUNK = 900
+const ECHO_LIMIT = 1800
+
+/** 回复时用得上的视频信息：查接口拿到的，或退而求其次从搜索结果里拿的 */
+interface VideoSummary {
+  bvid: string
+  title: string
+  owner: string
+  duration: number
+  pubdate: number
+  view: number | null
+}
+
+interface Resolved {
+  video: VideoSummary
+  /** link = 卡片里带着线索跟过去的；search = 按标题搜出来的；command = /bili 按关键词搜的 */
+  how: 'link' | 'search' | 'command'
+  /** 同名视频的个数（含自己） */
+  ties: number
+  /** search 时的命中方式 */
+  match?: { exact: boolean; truncated: boolean }
+  /** B 站已经查不到这个视频（稿件删了或不可见），只有链接能给 */
+  gone?: boolean
+}
+
+type Outcome = { ok: true; resolved: Resolved } | { ok: false; reason: string; detail?: string }
+
+function summaryFromVideo(video: VideoInfo): VideoSummary {
+  return { bvid: video.bvid, title: video.title, owner: video.owner, duration: video.duration, pubdate: video.pubdate, view: video.view }
+}
+
+function summaryFromItem(item: SearchItem): VideoSummary {
+  return {
+    bvid: item.bvid,
+    title: decodeEntities(stripTags(item.title)),
+    owner: item.author,
+    duration: item.duration,
+    pubdate: item.pubdate,
+    view: item.play,
+  }
+}
+
+function describeError(err: unknown): string {
+  if (err instanceof BiliError) return err.message
+  return err instanceof Error ? err.message : String(err)
+}
+
+function describeRef(ref: BiliRef): string {
+  switch (ref.kind) {
+    case 'bvid':
+      return `BV ${ref.bvid}`
+    case 'aid':
+      return `av${ref.aid}`
+    case 'short':
+      return `短链 ${ref.url}`
+    case 'url':
+      return ref.url
+    case 'relay':
+      return `QQ 中转页 ${ref.url}`
+  }
+}
+
+/** 每次处理事件前把这次请求的上下文同步给客户端：配置和 KV 都是按请求注入的 */
+function useClient(ctx: PluginContext<Config>): Config {
+  client.update({ cookie: ctx.config.cookie, userAgent: ctx.config.userAgent, kv: ctx.kv, logger: ctx.logger })
+  return ctx.config
+}
+
+/** 顺着卡片里的线索拿视频：BV 号、短链、网页、中转页 */
+async function resolveByRef(ref: BiliRef): Promise<Outcome> {
+  try {
+    const bvid = await client.resolveRef(ref)
+    if (!bvid) return { ok: false, reason: '链接里跟不到 B 站视频' }
+    const video = await client.getVideo(bvid)
+    if (!video) return { ok: true, resolved: { video: { bvid, title: '', owner: '', duration: 0, pubdate: 0, view: null }, how: 'link', ties: 1, gone: true } }
+    return { ok: true, resolved: { video: summaryFromVideo(video), how: 'link', ties: 1 } }
+  } catch (err) {
+    return { ok: false, reason: '查询 B 站接口失败', detail: describeError(err) }
+  }
+}
+
+/** 认卡片：先试卡片里埋的线索，没有或跟不通再按标题搜 */
+async function resolveCard(card: CardInfo, mode: MatchMode, startedAt: number): Promise<Outcome> {
+  if (card.ref) {
+    const byRef = await resolveByRef(card.ref)
+    // 线索跟不通不算完，标题还能搜；只有接口整体出错才就此打住
+    if (byRef.ok || byRef.detail !== undefined) return byRef
+  }
+  if (!card.title) return { ok: false, reason: '卡片上既没有标题，也没有能用的链接' }
+
+  try {
+    for (const keyword of searchKeywords(card.title)) {
+      if (Date.now() - startedAt > SEARCH_BUDGET_MS) return { ok: false, reason: '搜索超时了', detail: keyword }
+      const picked = pickBest(card, await client.search(keyword), mode)
+      if (picked === null) continue
+      // 搜索结果里标题、UP 主、时长、播放量都有，不用再查一次 view：少一个请求就少一次撞风控的机会
+      return {
+        ok: true,
+        resolved: {
+          video: summaryFromItem(picked.best),
+          how: 'search',
+          ties: picked.ties,
+          match: { exact: picked.best.exact, truncated: picked.best.truncated },
+        },
+      }
+    }
+    return { ok: false, reason: 'B 站没搜到标题对得上的视频', detail: card.title }
+  } catch (err) {
+    return { ok: false, reason: '查询 B 站接口失败', detail: describeError(err) }
+  }
+}
+
+function formatReply(resolved: Resolved, fallbackTitle: string, config: Config): string {
+  const { video } = resolved
+  const lines = [video.title ? `🎬 ${video.title}` : `🎬 ${fallbackTitle || `BV ${video.bvid}`}`]
+  if (config.detail && (video.owner || video.duration > 0)) {
+    const meta = [`UP：${video.owner || '（未知）'}`, formatDuration(video.duration), formatDate(video.pubdate)]
+    if (video.view !== null) meta.push(`${formatCount(video.view)}播放`)
+    lines.push(meta.join('｜'))
+  }
+  lines.push(`🔗 https://www.bilibili.com/video/${video.bvid}`)
+
+  const notes: string[] = []
+  if (resolved.gone) notes.push('B 站已经查不到这个视频的信息，稿件可能没了')
+  if (resolved.match?.truncated) notes.push('卡片上的标题不完整，是按开头对上的')
+  if (resolved.match && !resolved.match.exact && !resolved.match.truncated) notes.push('只是标题相近，可能不准')
+  if (resolved.ties > 1) notes.push(`B 站有 ${resolved.ties} 个同名视频，这是排在最前的；不对的话把链接发我`)
+  if (notes.length > 0) lines.push(`（${notes.join('；')}）`)
+  return lines.join('\n')
+}
+
+/** 同一个会话里同一个 key 在冷却期内 → true。第一次见到的 key 会被记下 */
+function inCooldown(session: Session, key: string, seconds: number): boolean {
+  if (seconds <= 0) return false
+  const now = Date.now()
+  if (cooldown.size > COOLDOWN_MAX_ENTRIES) {
+    for (const [id, at] of cooldown) if (now - at > 3600_000) cooldown.delete(id)
+    if (cooldown.size > COOLDOWN_MAX_ENTRIES) cooldown.clear()
+  }
+  const id = `${session.scene}:${session.targetId}:${key}`
+  const last = cooldown.get(id)
+  if (last !== undefined && now - last < seconds * 1000) return true
+  cooldown.set(id, now)
+  return false
+}
+
+/** 引用回复发不出去（卡片消息不一定能被引用）就退回普通回复，别让人什么都收不到 */
+async function send(session: Session, ctx: PluginContext<Config>, text: string): Promise<void> {
+  const first = await session.reply(ctx.config.quote ? { text, quote: true } : text)
+  if (first.ok || !ctx.config.quote) return
+  ctx.logger.debug('bili-card 引用回复失败，改普通回复', { status: first.status, error: first.error, code: first.code })
+  const second = await session.reply(text)
+  if (!second.ok) ctx.logger.warn('bili-card 回复发不出去', { status: second.status, error: second.error, code: second.code })
+}
+
+async function answer(
+  session: Session,
+  ctx: PluginContext<Config>,
+  outcome: Outcome,
+  fallbackTitle: string,
+  fields: Record<string, unknown>,
+): Promise<void> {
+  if (!outcome.ok) {
+    ctx.logger.info('bili-card 没认出来', { ...fields, reason: outcome.reason, detail: outcome.detail })
+    if (ctx.config.replyOnMiss) await session.reply(`🤔 没认出这个视频（${outcome.reason}）`)
+    return
+  }
+  ctx.logger.info('bili-card 认出来了', { ...fields, how: outcome.resolved.how, bvid: outcome.resolved.video.bvid, ties: outcome.resolved.ties })
+  await send(session, ctx, formatReply(outcome.resolved, fallbackTitle, ctx.config))
+}
+
+/** 调试回显：把这次收到的原始数据贴回聊天里，用来对照真实卡片长什么样 */
+async function echoDebug(session: Session, card: CardInfo | null): Promise<void> {
+  // ext 里的 auth_token 是平台下发给这条消息的凭证，不该原样贴回群里
+  const raw = JSON.stringify(session.raw).replace(/("auth_token=)[^"]*/g, '$1<已隐去>')
+  const head = card
+    ? `【bili-card 调试】认出卡片（${card.via}）\n标题：${card.title || '（无）'}\n来源：${card.source || '（无）'}\n线索：${card.ref ? describeRef(card.ref) : '（无）'}`
+    : '【bili-card 调试】没认出 B 站卡片，原始数据如下'
+  await session.reply(head)
+  const body = raw.length > ECHO_LIMIT ? `${raw.slice(0, ECHO_LIMIT)}…（共 ${raw.length} 字，已截断）` : raw
+  for (let offset = 0; offset < body.length; offset += ECHO_CHUNK) await session.reply(body.slice(offset, offset + ECHO_CHUNK))
+}
+
+async function onMessage({ session, ctx }: EventInput<Config>): Promise<void> {
+  const config = useClient(ctx)
+  const startedAt = Date.now()
+  const card = readCard(session.raw)
+  // 引用一张卡片来问，只在叫了机器人时才算；否则每条「引用卡片吐嘈」都会被当成提问
+  const addressed = session.scene === 'c2c' || session.atMe
+  const quoted = card === null && addressed ? readQuotedCard(session.raw) : null
+  // 命令消息交给 /bili 自己处理，免得同一条消息回两次
+  const isCommand = session.content.startsWith('/')
+  const link = card === null && quoted === null && !isCommand && config.scope === 'card+link'
+    ? findBiliRef(session.content, { bare: true })
+    : null
+
+  if (config.debugEcho && (card !== null || quoted !== null || link !== null || isCardLike(session.raw))) {
+    await echoDebug(session, card ?? quoted)
+  }
+
+  if (card !== null) {
+    const key = card.ref ? `ref:${describeRef(card.ref)}` : `title:${normalizeTitle(card.title)}`
+    if (inCooldown(session, key, config.cooldownSeconds)) return
+    await answer(session, ctx, await resolveCard(card, config.match, startedAt), card.title, { via: card.via, title: card.title })
+    return
+  }
+  if (quoted !== null) {
+    // 点名问的，不受冷却限制
+    await answer(session, ctx, await resolveCard(quoted, config.match, startedAt), quoted.title, {
+      via: quoted.via,
+      title: quoted.title,
+    })
+    return
+  }
+  if (link !== null) {
+    if (inCooldown(session, `ref:${describeRef(link)}`, config.cooldownSeconds)) return
+    await answer(session, ctx, await resolveByRef(link), '', { ref: describeRef(link) })
+  }
+}
+
+/** /bili <标题>：没有卡片标题可比对，直接取 B 站排在最前面的那个 */
+async function searchByKeyword(keyword: string, config: Config): Promise<string> {
+  try {
+    const top = (await client.search(keyword.slice(0, 100)))[0]
+    if (!top) return `B 站没搜到「${keyword}」`
+    return formatReply({ video: summaryFromItem(top), how: 'command', ties: 1 }, '', config)
+  } catch (err) {
+    return `❌ 查询 B 站失败：${describeError(err)}`
+  }
+}
+
+/** 探针报告 → 聊天里看得懂的一段话。哪一步断了就标在哪一步 */
+function formatProbe(report: ProbeReport): string {
+  const line = (label: string, step: ProbeStep): string => {
+    if (!step.ok) return `${label}：✗ ${step.error ?? '失败'}（${step.ms}ms）`
+    const detail = Object.entries(step)
+      .filter(([key]) => key !== 'ok' && key !== 'error' && key !== 'ms')
+      .map(([key, value]) => `${key}=${typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)}`)
+      .join('  ')
+    return `${label}：✓ ${detail}（${step.ms}ms）`
+  }
+  return [
+    `🩺 bili-card 探针（${report.time}）`,
+    line('B 站看到的出口', report.egress),
+    line('密钥 / buvid', report.boot),
+    line('搜索', report.search),
+    line('查视频', report.view),
+    '「搜索」或「查视频」打叉，说明这个出口被 B 站风控盯上了：在面板里给本插件填一个带 SESSDATA 的 B 站 Cookie 再试。',
+  ].join('\n')
+}
+
+export default definePlugin<Config>({
+  name: 'bili-card',
+  apiVersion: 1,
+  displayName: '哔哩哔哩卡片识别',
+  description: '自动认出聊天里的哔哩哔哩小程序卡片是哪个视频，回复能直接点开的链接和视频信息；也认 B 站链接和 BV 号',
+  permissions: ['net', 'kv'],
+
+  configSchema,
+  defaultConfig,
+
+  commands: {
+    bili: {
+      description: '认B站视频：链接/BV号/标题',
+      usage: '/bili <链接|BV号|标题>',
+      aliases: ['b站'],
+      async handler({ session, ctx, argText }) {
+        const config = useClient(ctx)
+        const arg = argText.trim()
+        const ref = arg ? findBiliRef(arg, { bare: true, relay: true }) : null
+        if (ref === null && readQuotedCard(session.raw) !== null) {
+          // 引用卡片又不带链接：事件处理器（它先跑）已经按那张卡片回过了，这里不重复
+          return undefined
+        }
+        if (ref !== null) {
+          const outcome = await resolveByRef(ref)
+          return outcome.ok ? formatReply(outcome.resolved, '', config) : `❌ ${outcome.reason}`
+        }
+        if (!arg) return '把 B 站链接、BV 号或视频标题发我；或者引用一张哔哩哔哩卡片再发 /bili'
+        return searchByKeyword(arg, config)
+      },
+    },
+
+    // 出口探针：装上之后先跑一次。Cloudflare 的真实出口到 B 站通不通，只有部署后才测得到
+    'bili test': {
+      description: '探针：测到B站通不通',
+      usage: '/bili test',
+      permission: 'bot_admin',
+      async handler({ ctx }) {
+        useClient(ctx)
+        return formatProbe(await client.probe())
+      },
+    },
+  },
+
+  // 优先级给高一点，赶在那些按优先级 0 监听全量消息的插件前面处理；不 block，别的插件照常收到这条消息
+  events: {
+    'qq.group.message': { priority: 10, handler: onMessage },
+    'qq.group.at_message': { priority: 10, handler: onMessage },
+    'qq.c2c.message': { priority: 10, handler: onMessage },
+  },
+
+  routes: [
+    {
+      method: 'GET',
+      path: '/probe',
+      auth: 'admin',
+      // 和 /bili test 是同一份探针，这里是 JSON 版：贴出来方便别人帮着看
+      async handler({ ctx }) {
+        useClient(ctx)
+        return Response.json(await client.probe())
+      },
+    },
+  ],
+})

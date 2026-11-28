@@ -1,0 +1,24 @@
+{
+  "name": "qflarebot-plugin-bili-card",
+  "version": "0.1.0",
+  "description": "识别 QQ 里的哔哩哔哩小程序卡片：能抠出直链就用直链，否则按标题搜 B 站精确匹配，回复视频链接与信息",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "qflarebot-plugin",
+    "bilibili"
+  ],
+  "scripts": {
+    "build": "qqbot-plugin build",
+    "sync": "qqbot-plugin build && node -e \"require('node:fs').copyFileSync('dist/manifest.json','manifest.json')\"",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@qqbot/plugin-cli": "file:../QFlareBot/packages/plugin-cli",
+    "@qqbot/sdk": "file:../QFlareBot/packages/sdk",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}

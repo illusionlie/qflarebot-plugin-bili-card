@@ -1,0 +1,757 @@
+/**
+ * B 站接口客户端：wbi 密钥、buvid、搜索、视频信息、短链与中转页解析、出口探针。
+ *
+ * 跑在 Cloudflare Workers 的海外机房出口上，没有登录态，风控比家里严格得多。下面每条规则都对应一次实测
+ * （2026-11-28，海外机房 IP、无登录 cookie）：
+ * - `wbi/search/type` 必须「wbi 签名 + buvid3 + 浏览器 UA + Referer」四样齐全，这样 22/22 通过；少任何一样都会被拦；
+ * - 机房 IP 上「浏览器 UA 却不带 buvid3」查 view 是必拦的，所以任何接口请求之前都先把 buvid 拿到手；
+ * - 被拦有两种样子：HTTP 412 配一个 HTML 页面，或者 HTTP 200 但 `data.v_voucher`。两种都要当成失败；
+ * - 被拦之后 IP 会「发热」，十几分钟内匿名请求都过不了——所以被拦后要退避，别接着敲；
+ * - 实在不行退到不签名的综合搜索 `search/all/v2`（实测裸请求头 18/18）。
+ *
+ * Cloudflare 的真实出口没测过：装上之后先跑一次 probe()，别假设它一定通。
+ */
+import type { Logger, ScopedKV } from '@qqbot/sdk'
+import { findBiliRef, hostOf, isBiliHost, type BiliRef } from './links.js'
+import { keyFromUrl, signWbi, type WbiKeys } from './wbi.js'
+
+const API = 'https://api.bilibili.com'
+const ZONE_URL = `${API}/x/web-interface/zone`
+const NAV_URL = `${API}/x/web-interface/nav`
+const SPI_URL = `${API}/x/frontend/finger/spi`
+const SIGNED_SEARCH_URL = `${API}/x/web-interface/wbi/search/type`
+const ALL_SEARCH_URL = `${API}/x/web-interface/search/all/v2`
+const VIEW_URL = `${API}/x/web-interface/view`
+const PAGE_REFERER = 'https://www.bilibili.com/'
+const SEARCH_REFERER = 'https://search.bilibili.com/'
+
+/** 实测通过的那一串桌面 Chrome UA。风控认的是「像不像浏览器」，curl 的 UA 一定被拦 */
+export const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+
+const REQUEST_TIMEOUT_MS = 6_000
+/** 同一个 isolate 里两次请求至少隔这么久。实测 2.5 秒一次连发 10 次没问题，更密的没测过 */
+const DEFAULT_PACE_MS = 1_500
+/** 内存里的启动数据这么久内直接用；过期或被拦时才刷新 */
+const BOOT_MEMORY_TTL = 6 * 3600_000
+/** KV 里的启动数据超过这个岁数就不信了（密钥按文档每天换） */
+const BOOT_KV_MAX_AGE = 12 * 3600_000
+const BOOT_KV_KEY = 'bili:boot'
+const BOOT_KV_TTL = 2 * 24 * 3600
+/** KV 每天只有 1000 次写额度，同一个 isolate 至少隔这么久才写一次 */
+const KV_WRITE_GAP = 10 * 60_000
+/** 被拦后「换一个新身份重试」至多这么久一次，免得在被拦的 IP 上连环换 buvid */
+const FORCED_REFRESH_GAP = 5 * 60_000
+/** 连续被拦后的退避时长，逐级加长；成功一次就清零 */
+const BREAKER_DELAYS = [15_000, 60_000, 300_000]
+const TTL_SEARCH = 30 * 60_000
+const TTL_VIDEO = 30 * 60_000
+const TTL_REF = 60 * 60_000
+const MAX_CACHE_ENTRIES = 300
+/** 跟进中转页时最多读这么多字节去找 BV 号 */
+const PAGE_SCAN_BYTES = 200_000
+
+/** 业务码：HTTP 412（openresty 层拦的）折成这个 */
+const BLOCKED_HTTP = -412
+/** 业务码：返回体里带 v_voucher（应用层拦的，要过人机验证）。Workers 过不了极验，只能当失败 */
+const BLOCKED_VOUCHER = -352
+
+const BV_RE = /^BV[0-9A-Za-z]{10}$/
+const DURATION_RE = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})$/
+/** 落地页里只认「明确指向某个视频」的写法，否则首页推荐位里一堆 BV 号，捡到哪个都是错的 */
+const BV_IN_PAGE_RE = /(?:\/video\/|"bvid"\s*:\s*"|bvid=|bvid%22%3A%22)(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])/i
+
+export interface SearchItem {
+  bvid: string
+  aid: number
+  /** 原样带着 `<em>` 高亮标签 */
+  title: string
+  author: string
+  /** 协议相对地址 `//i0.hdslb.com/…`，主机名在 i0/i1/i2 之间漂移，比对时只看路径 */
+  pic: string
+  /** 秒 */
+  duration: number
+  /** 投稿时间，秒级时间戳 */
+  pubdate: number
+  /** 播放量；B 站没给数字时为 null */
+  play: number | null
+}
+
+export interface VideoInfo {
+  bvid: string
+  aid: number
+  title: string
+  owner: string
+  duration: number
+  pubdate: number
+  view: number | null
+  pic: string
+  desc: string
+}
+
+export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>
+
+/** fetch 的 redirect 取值；workers-types 没有把它单独导出成全局类型 */
+type Redirect = NonNullable<RequestInit['redirect']>
+
+export interface BiliOptions {
+  /** 面板里填的整串 Cookie（可以带 SESSDATA），和匿名 buvid 合并，用户填的优先 */
+  cookie?: string
+  /** 请求头的 User-Agent，默认是实测通过的那串桌面 Chrome */
+  userAgent?: string
+  /** 插件作用域的 KV；没绑定就不传，只用 isolate 内存缓存 */
+  kv?: Pick<ScopedKV, 'getJSON' | 'put'>
+  logger?: Pick<Logger, 'debug' | 'warn'>
+  /** 测试用：替换网络请求 */
+  fetch?: Fetcher
+  /** 测试用：当前时间（毫秒） */
+  now?: () => number
+  /** 两次请求之间的最小间隔，默认 1500 毫秒；测试里设成 0 */
+  paceMs?: number
+}
+
+/** 探针里的一步：成了 ok=true，没成带 error，其余是这一步顺手记下的东西 */
+export interface ProbeStep {
+  ok: boolean
+  error?: string
+  ms: number
+  [key: string]: unknown
+}
+
+/** 探针报告，每一步单独记成败，哪一步断了一眼能看出来 */
+export interface ProbeReport {
+  time: string
+  egress: ProbeStep
+  boot: ProbeStep
+  search: ProbeStep
+  view: ProbeStep
+}
+
+/** B 站接口报的错。code 是业务码；HTTP 层出错时是状态码取负 */
+export class BiliError extends Error {
+  readonly code: number
+
+  constructor(code: number, message: string) {
+    super(`B 站接口 code=${code}：${message}`)
+    this.name = 'BiliError'
+    this.code = code
+  }
+}
+
+/** 搜索结果为空：只是用来跳过缓存，不往外抛 */
+class EmptyResult extends Error {
+  constructor() {
+    super('empty')
+  }
+}
+
+/**
+ * 退避冷却中。这是插件自己在节流，不是 B 站新给的拒绝——
+ * 所以 isBlocked 不认它，否则冷却期内来的请求会把冷却一档一档叠上去
+ */
+class CoolingDown extends BiliError {
+  constructor(waitSeconds: number) {
+    super(BLOCKED_VOUCHER, `风控冷却中，${waitSeconds} 秒后再试`)
+  }
+}
+
+/** 一次启动拿到的身份材料：wbi 密钥 + 匿名 buvid */
+interface Boot {
+  imgKey: string
+  subKey: string
+  buvid3: string
+  buvid4: string
+  /** buvid 的下发时间（秒），之后不要再变 */
+  b_nut: number
+  /** 这份数据的生成时间（毫秒） */
+  at: number
+}
+
+interface ApiEnvelope<T> {
+  code?: number
+  message?: string
+  data?: T
+}
+
+interface CacheEntry {
+  at: number
+  value: unknown
+}
+
+interface RequestOptions {
+  /** 启动数据自己的那两个请求不排队、也不要求先有 buvid（那时还没有） */
+  bootstrap?: boolean
+}
+
+type Json = Record<string, unknown>
+
+const defaultFetch: Fetcher = (url, init) => fetch(url, init)
+const defaultNow = () => Date.now()
+
+function isRecord(value: unknown): value is Json {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isBlocked(err: unknown): boolean {
+  return err instanceof BiliError && !(err instanceof CoolingDown) && (err.code === BLOCKED_HTTP || err.code === BLOCKED_VOUCHER)
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+/** B 站缺数字时拿别的东西顶替，转不成有限数字的一律当 0 */
+function num(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0
+  if (typeof value !== 'string' || value.trim() === '') return 0
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/** 可空的数字：B 站没给数字（缺失，或拿 "--" 顶替）时为 null，调用方据此决定显示不显示 */
+function optionalNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/** 搜索结果里的时长是 `"4:6"` 这种不补零的字符串（偶有 `"1:02:03"`），view 接口里才是秒 */
+function seconds(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0
+  const match = typeof value === 'string' ? DURATION_RE.exec(value.trim()) : null
+  if (!match) return 0
+  return Number(match[1] ?? 0) * 3600 + Number(match[2]) * 60 + Number(match[3])
+}
+
+function describe(err: unknown): string {
+  if (err instanceof Error) return err.message
+  return typeof err === 'object' && err !== null && 'message' in err ? String((err as { message: unknown }).message) : String(err)
+}
+
+async function discard(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined)
+}
+
+/** 只读响应体的前 maxBytes 字节：中转页可能有几百 KB，读多了白耗流量和 CPU */
+async function readPrefix(response: Response, maxBytes: number): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader) return ''
+  const chunks: Uint8Array[] = []
+  let received = 0
+  while (received < maxBytes) {
+    const { done, value } = await reader.read()
+    if (done || value === undefined) break
+    chunks.push(value)
+    received += value.byteLength
+  }
+  await reader.cancel().catch(() => undefined)
+  const merged = new Uint8Array(Math.min(received, maxBytes))
+  let offset = 0
+  for (const chunk of chunks) {
+    if (offset >= merged.length) break
+    const slice = chunk.subarray(0, merged.length - offset)
+    merged.set(slice, offset)
+    offset += slice.length
+  }
+  return new TextDecoder().decode(merged)
+}
+
+/**
+ * 搜索结果 → 统一的视频条目。普通搜索的 result 直接是条目，综合搜索的 result 是分组
+ * （`{ result_type, data[] }`，视频在 `"video"` 那组）。番剧、直播、课堂没有 BV 号，不要。
+ */
+function toItems(data: unknown): SearchItem[] {
+  if (!isRecord(data) || !Array.isArray(data.result)) return []
+  const rows: unknown[] = []
+  for (const entry of data.result) {
+    if (isRecord(entry) && typeof entry.result_type === 'string') {
+      if (entry.result_type === 'video' && Array.isArray(entry.data)) rows.push(...entry.data)
+    } else {
+      rows.push(entry)
+    }
+  }
+  const items: SearchItem[] = []
+  for (const row of rows) {
+    if (!isRecord(row)) continue
+    const bvid = str(row.bvid)
+    if (!BV_RE.test(bvid)) continue
+    items.push({
+      bvid,
+      aid: num(row.aid),
+      title: str(row.title),
+      author: str(row.author),
+      pic: str(row.pic),
+      duration: seconds(row.duration),
+      pubdate: num(row.pubdate),
+      play: optionalNumber(row.play),
+    })
+  }
+  return items
+}
+
+function toVideo(data: Json): VideoInfo {
+  const owner = isRecord(data.owner) ? data.owner : {}
+  const stat = isRecord(data.stat) ? data.stat : {}
+  return {
+    bvid: str(data.bvid),
+    aid: num(data.aid),
+    title: str(data.title),
+    owner: str(owner.name),
+    duration: num(data.duration),
+    pubdate: num(data.pubdate),
+    view: optionalNumber(stat.view),
+    pic: str(data.pic),
+    desc: str(data.desc),
+  }
+}
+
+export class BiliClient {
+  private readonly options: BiliOptions
+  private readonly cache = new Map<string, CacheEntry>()
+  private readonly flying = new Map<string, Promise<unknown>>()
+  private bootData: Boot | null = null
+  private lastKvWrite = 0
+  private lastRequestAt = 0
+  private lastForcedRefresh = 0
+  private blockedUntil = 0
+  private blockLevel = 0
+  /** 探针运行期间不受退避限制：它就是为了把每一步的真实结果测出来 */
+  private probing = false
+  /** 上一次搜索最终走哪条路成功的，探针用 */
+  private lastSearchPath = ''
+
+  constructor(options: BiliOptions = {}) {
+    this.options = options
+  }
+
+  /** 面板配置每次请求都可能变，由插件在处理事件前同步进来 */
+  update(options: Pick<BiliOptions, 'cookie' | 'userAgent' | 'kv' | 'logger'>): void {
+    this.options.cookie = options.cookie
+    this.options.userAgent = options.userAgent
+    this.options.kv = options.kv
+    this.options.logger = options.logger
+  }
+
+  private get now(): number {
+    return (this.options.now ?? defaultNow)()
+  }
+
+  // ---------- 对外 ----------
+
+  /** 搜视频。搜不到给空数组；被拦或接口出错抛 BiliError */
+  async search(keyword: string, page = 1): Promise<SearchItem[]> {
+    try {
+      return await this.cached(
+        `search:${page}:${keyword}`,
+        TTL_SEARCH,
+        async () => {
+          const items = await this.searchWithFallback(keyword, page)
+          // 空结果不缓存：万一哪天 B 站被拦时也回空列表，缓存了就是半小时都搜不出来
+          if (items.length === 0) throw new EmptyResult()
+          return items
+        },
+      )
+    } catch (err) {
+      if (err instanceof EmptyResult) return []
+      throw err
+    }
+  }
+
+  /** 按 BV 号取视频信息；视频不存在（已删除 / 稿件不可见）返回 null */
+  async getVideo(bvid: string): Promise<VideoInfo | null> {
+    return this.cached(`video:${bvid}`, TTL_VIDEO, () => this.fetchVideo(bvid))
+  }
+
+  /**
+   * 把卡片里的线索换成 BV 号，换不到返回 null。
+   * 短链、网页、中转页各跟一次跳转；中转页不跳的话再读它的页面找。
+   */
+  async resolveRef(ref: BiliRef): Promise<string | null> {
+    let current: BiliRef | null = ref
+    for (let hop = 0; hop < 3 && current !== null; hop++) {
+      // 显式标类型：循环里的收窄依赖下面的赋值，不标的话 TS 推不出来
+      const step: BiliRef = current
+      if (step.kind === 'bvid') return step.bvid
+      if (step.kind === 'aid') return (await this.fetchVideo(step.aid, 'aid'))?.bvid ?? null
+      const redirect: Redirect = step.kind === 'relay' ? 'follow' : 'manual'
+      current = await this.cached<BiliRef | null>(`ref:${step.url}`, TTL_REF, () => this.bvidBehind(step.url, redirect))
+    }
+    return null
+  }
+
+  /**
+   * 出口探针：从这只 Worker 所在的网络位置依次试「B 站看到的出口 IP → 拿密钥和 buvid → 搜索 → 查视频」，
+   * 每一步单独记结果。Cloudflare 的真实出口只有部署之后才测得到，装上先跑一次这个。
+   */
+  async probe(keyword = 'Never Gonna Give You Up Rick Astley', bvid = 'BV1GJ411x7h7'): Promise<ProbeReport> {
+    const step = async (run: (out: ProbeStep) => Promise<void>): Promise<ProbeStep> => {
+      const out: ProbeStep = { ok: false, ms: 0 }
+      const startedAt = Date.now()
+      try {
+        await run(out)
+        out.ok = true
+      } catch (err) {
+        out.error = describe(err)
+      } finally {
+        out.ms = Date.now() - startedAt
+      }
+      return out
+    }
+    this.probing = true
+    this.blockLevel = 0
+    this.blockedUntil = 0
+    try {
+      const egress = await step(async (out) => {
+        const zone = await this.getJson<Json>(ZONE_URL, PAGE_REFERER, { bootstrap: true })
+        if (zone.code !== 0 || !isRecord(zone.data)) throw new BiliError(zone.code ?? -1, zone.message ?? '')
+        out.ip = zone.data.addr
+        out.region = [str(zone.data.country), str(zone.data.province), str(zone.data.city)].filter(Boolean).join(' ')
+        out.isp = zone.data.isp
+      })
+      const boot = await step(async (out) => {
+        const fresh = await this.boot(true)
+        out.keys = fresh.imgKey !== ''
+        out.buvid = fresh.buvid3 !== ''
+        if (!fresh.buvid3) throw new BiliError(-1, '拿不到 buvid')
+      })
+      const search = await step(async (out) => {
+        const items = await this.searchWithFallback(keyword, 1)
+        out.path = this.lastSearchPath
+        out.count = items.length
+        out.first = items[0] ? { bvid: items[0].bvid, title: items[0].title, author: items[0].author } : null
+        if (items.length === 0) throw new BiliError(-1, '搜索返回 0 条')
+      })
+      const view = await step(async (out) => {
+        const video = await this.fetchVideo(bvid)
+        if (!video) throw new BiliError(-404, '查不到这个视频')
+        out.title = video.title
+        out.owner = video.owner
+      })
+      return { time: new Date(this.now).toISOString(), egress, boot, search, view }
+    } finally {
+      this.probing = false
+    }
+  }
+
+  // ---------- 搜索 ----------
+
+  /** 主路径签名的 `wbi/search/type`；被拦就换个身份重来一次；还不行退到不签名的综合搜索 */
+  private async searchWithFallback(keyword: string, page: number): Promise<SearchItem[]> {
+    // 冷却中就直接失败，别再进降级链：链上每一步都会再撞一次冷却
+    this.assertNotBlocked()
+    this.lastSearchPath = ''
+    let failure: unknown = null
+    try {
+      const items = await this.signedSearch(keyword, page)
+      if (items.length > 0) {
+        this.searchSucceeded('wbi/search/type')
+        return items
+      }
+    } catch (err) {
+      if (!(err instanceof BiliError)) throw err
+      failure = err
+      if (isBlocked(err)) {
+        await this.refreshIdentity()
+        try {
+          const retry = await this.signedSearch(keyword, page)
+          if (retry.length > 0) {
+            this.searchSucceeded('wbi/search/type（换身份重试）')
+            return retry
+          }
+        } catch (again) {
+          if (!(again instanceof BiliError)) throw again
+          failure = again
+        }
+      }
+    }
+    try {
+      // 签名搜索回了空列表也走到这里：分不清是真没有，还是被软拦，换个接口再确认一次
+      const items = await this.allSearch(keyword)
+      this.searchSucceeded('search/all/v2')
+      return items
+    } catch (err) {
+      // 只有确认是被拦才退避：参数错（-400）之类是我们的问题，冷却也没用
+      if (isBlocked(failure) || isBlocked(err)) this.tripBreaker()
+      this.options.logger?.warn('bili-card 搜索失败', { signed: describe(failure), all: describe(err) })
+      throw failure ?? err
+    }
+  }
+
+  private async signedSearch(keyword: string, page: number): Promise<SearchItem[]> {
+    const boot = await this.boot()
+    if (!boot.imgKey) throw new BiliError(-1, '没有 wbi 密钥，签不了名')
+    const query = signWbi({ search_type: 'video', keyword, page }, boot, Math.floor(this.now / 1000))
+    const json = await this.getJson<Json>(`${SIGNED_SEARCH_URL}?${query}`, SEARCH_REFERER)
+    if (json.code !== 0) throw new BiliError(json.code ?? -1, json.message ?? '')
+    return toItems(json.data)
+  }
+
+  private async allSearch(keyword: string): Promise<SearchItem[]> {
+    await this.boot().catch(() => null)
+    const query = new URLSearchParams({ keyword })
+    const json = await this.getJson<Json>(`${ALL_SEARCH_URL}?${query}`, SEARCH_REFERER)
+    if (json.code !== 0) throw new BiliError(json.code ?? -1, json.message ?? '')
+    return toItems(json.data)
+  }
+
+  private async fetchVideo(id: string, by: 'bvid' | 'aid' = 'bvid'): Promise<VideoInfo | null> {
+    const json = await this.getJson<Json>(`${VIEW_URL}?${by}=${encodeURIComponent(id)}`, PAGE_REFERER)
+    if (json.code === -404) return null
+    const data = json.data
+    if (json.code !== 0 || !isRecord(data) || typeof data.bvid !== 'string') {
+      throw new BiliError(json.code ?? -1, json.message ?? '')
+    }
+    return toVideo(data)
+  }
+
+  // ---------- 被拦之后 ----------
+
+  private assertNotBlocked(): void {
+    if (!this.probing && this.now < this.blockedUntil) {
+      throw new CoolingDown(Math.ceil((this.blockedUntil - this.now) / 1000))
+    }
+  }
+
+  private tripBreaker(): void {
+    this.blockLevel = Math.min(this.blockLevel + 1, BREAKER_DELAYS.length)
+    this.blockedUntil = this.now + (BREAKER_DELAYS[this.blockLevel - 1] as number)
+  }
+
+  private searchSucceeded(path: string): void {
+    this.lastSearchPath = path
+    this.blockLevel = 0
+    this.blockedUntil = 0
+  }
+
+  /** 被拦之后换一份新身份（新 buvid + 新密钥）。有限流，免得在被拦的 IP 上连环换 buvid */
+  private async refreshIdentity(): Promise<void> {
+    const now = this.now
+    if (now - this.lastForcedRefresh < FORCED_REFRESH_GAP) return
+    this.lastForcedRefresh = now
+    try {
+      await this.boot(true)
+    } catch {
+      // 换不到就算了，接着走降级
+    }
+  }
+
+  // ---------- 启动数据：wbi 密钥 + buvid ----------
+
+  private async boot(forceRefresh = false): Promise<Boot> {
+    const now = this.now
+    if (!forceRefresh && this.bootData && now - this.bootData.at < BOOT_MEMORY_TTL) return this.bootData
+
+    // 强制刷新时连 KV 也不信：KV 里那份正是刚被拒的
+    let stored: Boot | null = null
+    if (!forceRefresh && !this.bootData) stored = await this.readBoot(now)
+    if (stored) {
+      this.bootData = stored
+      return stored
+    }
+
+    // 强制刷新就是换身份，buvid 也重新拿；普通刷新时 buvid 留着不动（b_nut 才对得上）
+    const previous = forceRefresh ? null : this.bootData
+    const [keys, buvid] = await Promise.all([
+      this.fetchKeys().catch(() => null),
+      previous
+        ? Promise.resolve({ buvid3: previous.buvid3, buvid4: previous.buvid4, b_nut: previous.b_nut })
+        : this.fetchBuvid().catch(() => null),
+    ])
+    const fresh: Boot = {
+      imgKey: keys?.imgKey ?? previous?.imgKey ?? '',
+      subKey: keys?.subKey ?? previous?.subKey ?? '',
+      buvid3: buvid?.buvid3 ?? '',
+      buvid4: buvid?.buvid4 ?? '',
+      b_nut: buvid?.b_nut ?? 0,
+      at: now,
+    }
+    this.bootData = fresh
+    // 缺了密钥或 buvid 也还有一部分接口能用（view 和综合搜索不签名）；只是这份残缺数据不往 KV 里放
+    if (fresh.imgKey && fresh.buvid3) await this.saveBoot(fresh)
+    return fresh
+  }
+
+  /** nav 在未登录时回 code=-101，但 wbi_img 照样给，所以不看 code */
+  private async fetchKeys(): Promise<WbiKeys | null> {
+    const json = await this.getJson<Json>(NAV_URL, PAGE_REFERER, { bootstrap: true })
+    const wbi = json.data?.wbi_img
+    if (!isRecord(wbi)) return null
+    const img = keyFromUrl(str(wbi.img_url))
+    const sub = keyFromUrl(str(wbi.sub_url))
+    return img && sub ? { imgKey: img, subKey: sub } : null
+  }
+
+  private async fetchBuvid(): Promise<Pick<Boot, 'buvid3' | 'buvid4' | 'b_nut'> | null> {
+    const json = await this.getJson<Json>(SPI_URL, PAGE_REFERER, { bootstrap: true })
+    const buvid3 = str(json.data?.b_3)
+    if (!buvid3) return null
+    return { buvid3, buvid4: str(json.data?.b_4), b_nut: Math.floor(this.now / 1000) }
+  }
+
+  private async readBoot(now: number): Promise<Boot | null> {
+    if (!this.options.kv) return null
+    try {
+      const stored = await this.options.kv.getJSON<Partial<Boot>>(BOOT_KV_KEY)
+      if (!stored || typeof stored.imgKey !== 'string' || typeof stored.buvid3 !== 'string' || typeof stored.at !== 'number') return null
+      if (now - stored.at > BOOT_KV_MAX_AGE) return null
+      return {
+        imgKey: stored.imgKey,
+        subKey: str(stored.subKey),
+        buvid3: stored.buvid3,
+        buvid4: str(stored.buvid4),
+        b_nut: num(stored.b_nut),
+        at: stored.at,
+      }
+    } catch {
+      // KV 不可用就当没有，只靠内存缓存
+      return null
+    }
+  }
+
+  private async saveBoot(boot: Boot): Promise<void> {
+    const kv = this.options.kv
+    const now = this.now
+    // 写之前先占住名额，并发的两次保存只会写一次
+    if (!kv || now - this.lastKvWrite < KV_WRITE_GAP) return
+    this.lastKvWrite = now
+    try {
+      await kv.put(BOOT_KV_KEY, boot, { ttl: BOOT_KV_TTL })
+    } catch (err) {
+      this.options.logger?.debug('bili-card 启动数据写 KV 失败（不影响使用）', { error: describe(err) })
+    }
+  }
+
+  // ---------- 跟跳转 ----------
+
+  /**
+   * 跟一条地址找 BV 号。manual：只看第一跳的 Location，拿不到再读落地页；
+   * follow：一路跟到底看最终地址（QQ 中转页靠脚本跳转，地址栏不变，还得读页面）。
+   */
+  private async bvidBehind(url: string, redirect: Redirect, depth = 0): Promise<BiliRef | null> {
+    const first = await this.request(url, PAGE_REFERER, redirect)
+    const location = first.headers.get('location')
+    if (location) {
+      await discard(first)
+      const next = new URL(location, url).toString()
+      if (depth >= 2) return findBiliRef(next)
+      return findBiliRef(next) ?? this.bvidBehind(next, 'follow', depth + 1)
+    }
+    // 拿不到 Location 的 3xx：运行时把跳转藏起来了，那就老老实实跟到底
+    if (first.status >= 300 && first.status < 400) {
+      await discard(first)
+      return depth < 2 ? this.bvidBehind(url, 'follow', depth + 1) : null
+    }
+    const direct = findBiliRef(first.url)
+    if (direct) {
+      await discard(first)
+      return direct
+    }
+    return this.bvidInPage(first)
+  }
+
+  private async bvidInPage(response: Response): Promise<BiliRef | null> {
+    const type = response.headers.get('content-type') ?? ''
+    if (!/text\/html|application\/json|text\/plain/i.test(type)) {
+      await discard(response)
+      return null
+    }
+    const page = await readPrefix(response, PAGE_SCAN_BYTES)
+    const bv = BV_IN_PAGE_RE.exec(page)
+    if (bv) return { kind: 'bvid', bvid: bv[1]! }
+    return findBiliRef(page)
+  }
+
+  // ---------- 请求 ----------
+
+  private async getJson<T>(url: string, referer: string, options?: RequestOptions): Promise<ApiEnvelope<T>> {
+    const response = await this.request(url, referer, 'follow', options)
+    if (!response.ok) {
+      await discard(response)
+      // 412 是 openresty 层的风控拦截，回的是 HTML 页面，折成业务码统一处理
+      throw new BiliError(response.status === 412 ? BLOCKED_HTTP : -response.status, `HTTP ${response.status}`)
+    }
+    const text = await response.text()
+    let json: ApiEnvelope<T>
+    try {
+      json = JSON.parse(text) as ApiEnvelope<T>
+    } catch {
+      throw new BiliError(-1, '返回的不是 JSON')
+    }
+    // 应用层的拦截长这样：HTTP 200、code 0，但 data 里只有一张「验证码」
+    if (isRecord(json.data) && typeof json.data.v_voucher === 'string') {
+      throw new BiliError(BLOCKED_VOUCHER, '被风控拦下，要求过人机验证')
+    }
+    return json
+  }
+
+  private async request(url: string, referer: string, redirect: Redirect, options: RequestOptions = {}): Promise<Response> {
+    const toBili = isBiliHost(hostOf(url))
+    if (toBili && !options.bootstrap) {
+      this.assertNotBlocked()
+      // 机房 IP 上「浏览器 UA 却不带 buvid3」是必拦的：先确保 buvid 到手（拿不到也照发，聊胜于无）
+      if (this.bootData === null) await this.boot().catch(() => null)
+      await this.pace()
+    }
+    // QQ 的域名不是 B 站的，别把 B 站的 cookie 和 Referer 送过去
+    const headers: Record<string, string> = {
+      'User-Agent': this.options.userAgent || DEFAULT_USER_AGENT,
+      Accept: toBili
+        ? 'application/json, text/plain, */*'
+        : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    }
+    if (toBili) {
+      headers.Referer = referer
+      const cookie = this.cookieHeader()
+      if (cookie) headers.Cookie = cookie
+    }
+    const fetcher = this.options.fetch ?? defaultFetch
+    this.lastRequestAt = this.now
+    return fetcher(url, { headers, redirect, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+  }
+
+  /** 同一个 isolate 里两次请求之间留点空隙。时间可注入，测试里把间隔设成 0 */
+  private async pace(): Promise<void> {
+    const gap = this.options.paceMs ?? DEFAULT_PACE_MS
+    if (this.lastRequestAt <= 0 || gap <= 0) return
+    const wait = this.lastRequestAt + gap - this.now
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+  }
+
+  /** 匿名 buvid 和用户填的 Cookie 合并，重名时用户填的优先 */
+  private cookieHeader(): string {
+    const merged = new Map<string, string>()
+    const pairs: string[] = []
+    if (this.bootData) {
+      pairs.push(`buvid3=${this.bootData.buvid3}`, `buvid4=${this.bootData.buvid4}`, `b_nut=${this.bootData.b_nut}`)
+    }
+    pairs.push(...(this.options.cookie ?? '').split(';'))
+    for (const pair of pairs) {
+      const index = pair.indexOf('=')
+      if (index <= 0) continue
+      const name = pair.slice(0, index).trim()
+      const value = pair.slice(index + 1).trim()
+      if (name && value) merged.set(name, value)
+    }
+    return [...merged].map(([name, value]) => `${name}=${value}`).join('; ')
+  }
+
+  // ---------- 缓存 ----------
+
+  /** isolate 内存缓存，带并发合并；加载失败不缓存。只是省请求用的，isolate 随时可能被回收，不放必须准的状态 */
+  private cached<T>(key: string, ttl: number, load: () => Promise<T>): Promise<T> {
+    const hit = this.cache.get(key)
+    if (hit && this.now - hit.at < ttl) return Promise.resolve(hit.value as T)
+    const running = this.flying.get(key)
+    if (running) return running as Promise<T>
+    const task = (async () => {
+      try {
+        const value = await load()
+        this.cache.set(key, { at: this.now, value })
+        if (this.cache.size > MAX_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value as string)
+        return value
+      } finally {
+        this.flying.delete(key)
+      }
+    })()
+    this.flying.set(key, task)
+    return task
+  }
+}
