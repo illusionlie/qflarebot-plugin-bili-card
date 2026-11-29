@@ -226,6 +226,60 @@ function describe(err: unknown): string {
   return typeof err === 'object' && err !== null && 'message' in err ? String((err as { message: unknown }).message) : String(err)
 }
 
+/** 只有 bilibili.com 及其子域才配收到用户填的 Cookie。b23.tv 这类短链域名同属 B 站，但解析短链用不着登录态，浏览器也不会把 Cookie 送过去 */
+function isApiHost(host: string): boolean {
+  return host === 'bilibili.com' || host.endsWith('.bilibili.com')
+}
+
+type CookiePair = [name: string, value: string]
+
+/**
+ * 解析用户填的 Cookie。默认是请求头格式（`a=1; b=2`），Cookie 编辑器里的「Header String」就是这种；
+ * 也认同一类工具导出的 JSON（`[{name, value}]` 或 `{名字: 值}`）和 Netscape 文件——
+ * 格式粘错时如果直接忽略，面板里照样显示「已设置」，发出去的却是匿名身份，很难察觉。
+ */
+export function parseCookie(input: string): CookiePair[] {
+  const text = input.trim()
+  if (text === '') return []
+
+  if (text[0] === '{' || text[0] === '[') {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      const pairs: CookiePair[] = []
+      const add = (name: unknown, value: unknown): void => {
+        if (typeof name === 'string' && (typeof value === 'string' || typeof value === 'number')) pairs.push([name, String(value)])
+      }
+      if (isRecord(parsed)) {
+        for (const [name, value] of Object.entries(parsed)) add(name, value)
+      } else if (Array.isArray(parsed)) {
+        for (const entry of parsed) if (isRecord(entry)) add(entry.name, entry.value)
+      }
+      return pairs
+    } catch {
+      // 长得像 JSON 但解不动：当作没填，总比把一串乱码当 Cookie 发出去强
+      return []
+    }
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    // `#HttpOnly_` 开头的是 HttpOnly 的 Cookie（SESSDATA 就是），只滤掉真正的注释行
+    .filter((line) => line !== '' && !(line.startsWith('#') && !line.startsWith('#HttpOnly_')))
+  // Netscape：每行 7 个制表符分隔的字段，第 6、7 个是名字和值
+  if (lines.every((line) => line.split('\t').length >= 7)) {
+    return lines.map((line) => {
+      const fields = line.split('\t')
+      return [fields[5] ?? '', fields[6] ?? '']
+    })
+  }
+
+  return text.split(';').map((pair) => {
+    const index = pair.indexOf('=')
+    return index > 0 ? [pair.slice(0, index).trim(), pair.slice(index + 1).trim()] : ['', '']
+  })
+}
+
 async function discard(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => undefined)
 }
@@ -317,14 +371,18 @@ export class BiliClient {
   private probing = false
   /** 上一次搜索最终走哪条路成功的，探针用 */
   private lastSearchPath = ''
+  /** 用户填的 Cookie 拆好的名字/值对 */
+  private userCookie: CookiePair[] = []
 
   constructor(options: BiliOptions = {}) {
     this.options = options
+    this.userCookie = parseCookie(options.cookie ?? '')
   }
 
   /** 面板配置每次请求都可能变，由插件在处理事件前同步进来 */
   update(options: Pick<BiliOptions, 'cookie' | 'userAgent' | 'kv' | 'logger'>): void {
     this.options.cookie = options.cookie
+    this.userCookie = parseCookie(options.cookie ?? '')
     this.options.userAgent = options.userAgent
     this.options.kv = options.kv
     this.options.logger = options.logger
@@ -683,7 +741,8 @@ export class BiliClient {
   }
 
   private async request(url: string, referer: string, redirect: Redirect, options: RequestOptions = {}): Promise<Response> {
-    const toBili = isBiliHost(hostOf(url))
+    const host = hostOf(url)
+    const toBili = isBiliHost(host)
     if (toBili && !options.bootstrap) {
       this.assertNotBlocked()
       // 机房 IP 上「浏览器 UA 却不带 buvid3」是必拦的：先确保 buvid 到手（拿不到也照发，聊胜于无）
@@ -699,7 +758,8 @@ export class BiliClient {
     }
     if (toBili) {
       headers.Referer = referer
-      const cookie = this.cookieHeader()
+      // 用户填的 Cookie 只发给 bilibili.com；短链域名只带匿名 buvid
+      const cookie = this.cookieHeader(isApiHost(host))
       if (cookie) headers.Cookie = cookie
     }
     const fetcher = this.options.fetch ?? defaultFetch
@@ -716,21 +776,17 @@ export class BiliClient {
   }
 
   /** 匿名 buvid 和用户填的 Cookie 合并，重名时用户填的优先 */
-  private cookieHeader(): string {
+  private cookieHeader(includeUserCookie: boolean): string {
     const merged = new Map<string, string>()
-    const pairs: string[] = []
     if (this.bootData) {
-      pairs.push(`buvid3=${this.bootData.buvid3}`, `buvid4=${this.bootData.buvid4}`, `b_nut=${this.bootData.b_nut}`)
+      merged.set('buvid3', this.bootData.buvid3)
+      merged.set('buvid4', this.bootData.buvid4)
+      merged.set('b_nut', String(this.bootData.b_nut))
     }
-    pairs.push(...(this.options.cookie ?? '').split(';'))
-    for (const pair of pairs) {
-      const index = pair.indexOf('=')
-      if (index <= 0) continue
-      const name = pair.slice(0, index).trim()
-      const value = pair.slice(index + 1).trim()
-      if (name && value) merged.set(name, value)
+    if (includeUserCookie) {
+      for (const [name, value] of this.userCookie) if (name && value) merged.set(name, value)
     }
-    return [...merged].map(([name, value]) => `${name}=${value}`).join('; ')
+    return [...merged].filter(([, value]) => value !== '').map(([name, value]) => `${name}=${value}`).join('; ')
   }
 
   // ---------- 缓存 ----------

@@ -101,7 +101,9 @@ const configSchema: JsonSchema = {
     cookie: {
       type: 'string',
       title: 'B 站 Cookie（可选）',
-      description: '整串粘贴，带上 `SESSDATA` 能明显提高搜索成功率、还能看到播放量。不填就用匿名身份',
+      description:
+        '格式是浏览器 Cookie 请求头那种 `名字=值; 名字=值`（Cookie 编辑器里选 **Header String**），最少只要 `SESSDATA=…`；' +
+        '导出的 JSON 和 Netscape 文件也能直接粘。不填就用匿名身份。它相当于账号的登录凭证，建议用小号',
       format: 'textarea',
       writeOnly: true,
     },

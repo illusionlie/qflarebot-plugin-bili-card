@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createMemoryKV } from '@qqbot/sdk/testing'
 import type { ScopedKV } from '@qqbot/sdk'
-import { BiliClient, BiliError, type Fetcher } from './bilibili.js'
+import { BiliClient, BiliError, parseCookie, type Fetcher } from './bilibili.js'
 import { md5 } from './md5.js'
 
 const IMG_URL = 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png'
@@ -393,6 +393,31 @@ describe('Cookie 合并', () => {
     )
   })
 
+  it('用户填的 Cookie 只发给 bilibili.com；b23 短链域名只带匿名 buvid', async () => {
+    const { instance, calls } = setup((call) => {
+      if (call.url === NAV) return nav()
+      if (call.url === SPI) return spi()
+      if (call.url === 'https://b23.tv/aaa') return new Response(null, { status: 302, headers: { location: 'https://www.bilibili.com/video/BV1xx411c7mD' } })
+      return call.url.startsWith(VIEW) ? json(VIDEO_RESULT) : undefined
+    }, { cookie: 'SESSDATA=abc123' })
+    await instance.resolveRef({ kind: 'short', url: 'https://b23.tv/aaa' })
+    expect(calls.find((call) => call.url === 'https://b23.tv/aaa')?.headers.cookie).toBe('buvid3=anon-buvid-3infoc; buvid4=anon-buvid-4infoc; b_nut=1702204169')
+    await instance.getVideo('BV1xx411c7mD')
+    expect(calls.find((call) => call.url.startsWith(VIEW))?.headers.cookie).toContain('SESSDATA=abc123')
+  })
+
+  it('面板里改了 Cookie，下一次请求就用新的', async () => {
+    const { calls, fetcher } = setup((call) => (call.url.startsWith(VIEW) ? json(VIDEO_RESULT) : undefined), { cookie: 'SESSDATA=old' })
+    const instance = new BiliClient({ fetch: fetcher, now: () => NOW, paceMs: 0 })
+    instance.update({ cookie: 'SESSDATA=old' })
+    await instance.getVideo('BV1xx411c7mD')
+    expect(calls.find((call) => call.url.startsWith(VIEW))?.headers.cookie).toContain('SESSDATA=old')
+
+    instance.update({ cookie: '{"SESSDATA":"new"}' })
+    await instance.getVideo('BV1GJ411x7h7')
+    expect(calls.filter((call) => call.url.startsWith(VIEW)).at(-1)?.headers.cookie).toContain('SESSDATA=new')
+  })
+
   it('可以换 User-Agent', async () => {
     const { instance, calls, fetcher } = setup((call) => (call.url.startsWith(VIEW) ? json(VIDEO_RESULT) : undefined))
     const custom = new BiliClient({ fetch: fetcher, now: () => NOW, paceMs: 0, userAgent: 'MyBot/1.0', cookie: 'buvid3=x' })
@@ -432,6 +457,38 @@ describe('BiliClient.probe', () => {
     expect(report.search).toMatchObject({ ok: false })
     expect(String(report.search.error)).toContain('412')
     expect(report.view.ok).toBe(true)
+  })
+})
+
+describe('parseCookie', () => {
+  it('请求头格式（Cookie 编辑器里的 Header String）', () => {
+    expect(parseCookie('SESSDATA=abc%2C123; bili_jct=xyz; DedeUserID=42')).toEqual([
+      ['SESSDATA', 'abc%2C123'],
+      ['bili_jct', 'xyz'],
+      ['DedeUserID', '42'],
+    ])
+    expect(parseCookie('  SESSDATA=abc  ')).toEqual([['SESSDATA', 'abc']])
+    expect(parseCookie('')).toEqual([])
+  })
+
+  it('Cookie 编辑器导出的 JSON：数组或对象都行', () => {
+    expect(
+      parseCookie('[{"domain":".bilibili.com","name":"SESSDATA","value":"abc","httpOnly":true},{"name":"bili_jct","value":"xyz"}]'),
+    ).toEqual([['SESSDATA', 'abc'], ['bili_jct', 'xyz']])
+    expect(parseCookie('{"SESSDATA":"abc","DedeUserID":42}')).toEqual([['SESSDATA', 'abc'], ['DedeUserID', '42']])
+  })
+
+  it('Netscape 文件：HttpOnly 的行以 #HttpOnly_ 开头，不能当注释滤掉', () => {
+    const netscape = [
+      '# Netscape HTTP Cookie File',
+      '#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1919991199\tSESSDATA\tabc%2C123',
+      '.bilibili.com\tTRUE\t/\tFALSE\t1919991199\tbili_jct\txyz',
+    ].join('\n')
+    expect(parseCookie(netscape)).toEqual([['SESSDATA', 'abc%2C123'], ['bili_jct', 'xyz']])
+  })
+
+  it('长得像 JSON 但解不动 → 当作没填，不把乱码当 Cookie 发出去', () => {
+    expect(parseCookie('[{"name": "SESSDATA", ')).toEqual([])
   })
 })
 
