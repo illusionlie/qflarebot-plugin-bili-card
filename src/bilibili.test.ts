@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createMemoryKV } from '@qqbot/sdk/testing'
 import type { ScopedKV } from '@qqbot/sdk'
+import type { PageOpener } from './browser.js'
 import { BiliClient, BiliError, parseCookie, type Fetcher } from './bilibili.js'
 import { md5 } from './md5.js'
 
@@ -489,6 +490,190 @@ describe('parseCookie', () => {
 
   it('长得像 JSON 但解不动 → 当作没填，不把乱码当 Cookie 发出去', () => {
     expect(parseCookie('[{"name": "SESSDATA", ')).toEqual([])
+  })
+})
+
+describe('经浏览器访问（Browser Rendering）', () => {
+  const SPI_TEXT = JSON.stringify({ code: 0, data: { b_3: 'browser-buvid-3infoc', b_4: 'browser-buvid-4infoc' }, message: 'ok' })
+  const ZONE = 'https://api.bilibili.com/x/web-interface/zone'
+
+  /** 假的浏览器页面：记下开过哪些地址、种了哪些 Cookie、关没关 */
+  function fakeBrowser(responder: (url: string) => { status: number; text: string }) {
+    const opened: string[] = []
+    const cookieNames: string[][] = []
+    const state = { sessions: 0, closes: 0 }
+    const openPage: PageOpener = async () => {
+      state.sessions++
+      return {
+        async open(url) {
+          opened.push(url)
+          return responder(url)
+        },
+        async setCookies(pairs) {
+          cookieNames.push(pairs.map(([name]) => name))
+        },
+        async close() {
+          state.closes++
+        },
+        async shutdown() {},
+      }
+    }
+    /** 浏览器模式下不该有任何直接 fetch 打到 B 站接口，所以给它一个一调用就炸的 fetch */
+    const noFetch: Fetcher = async (url) => {
+      throw new Error(`不该直接 fetch：${url}`)
+    }
+    const client = (options: { kv?: KV; cookie?: string; fetch?: Fetcher } = {}) =>
+      new BiliClient({ openPage, now: () => NOW, paceMs: 0, ...options })
+    return { opened, cookieNames, state, client, noFetch }
+  }
+
+  it('搜索：开会话 → 取 buvid → 种 Cookie → 导航到不签名的综合搜索 → 关会话', async () => {
+    const browser = fakeBrowser((url) => ({ status: 200, text: url === SPI ? SPI_TEXT : JSON.stringify(ALL_RESULT) }))
+    const instance = browser.client({ fetch: browser.noFetch })
+    expect(instance.mode).toBe('browser')
+    expect(await instance.search('Never')).toEqual([ITEM])
+    expect(browser.opened).toEqual([SPI, `${ALL}?keyword=Never`])
+    expect(browser.cookieNames).toEqual([['buvid3', 'buvid4', 'b_nut']])
+    expect(browser.state).toEqual({ sessions: 1, closes: 1 })
+  })
+
+  it('buvid 拿一次就留着：后面的调用直接种，不再导航 spi', async () => {
+    const browser = fakeBrowser((url) => ({ status: 200, text: url === SPI ? SPI_TEXT : JSON.stringify(ALL_RESULT) }))
+    const instance = browser.client({ fetch: browser.noFetch })
+    await instance.search('Never')
+    await instance.search('Gonna')
+    expect(browser.opened).toEqual([SPI, `${ALL}?keyword=Never`, `${ALL}?keyword=Gonna`])
+    expect(browser.state).toEqual({ sessions: 2, closes: 2 })
+  })
+
+  it('KV 里存过的 buvid，新 isolate 直接拿来用', async () => {
+    const kv = createMemoryKV()
+    await kv.put('bili:boot', { imgKey: '', subKey: '', buvid3: 'stored-buvid', buvid4: 'stored-buvid4', b_nut: 1, at: NOW })
+    const browser = fakeBrowser(() => ({ status: 200, text: JSON.stringify(ALL_RESULT) }))
+    await browser.client({ kv, fetch: browser.noFetch }).search('Never')
+    expect(browser.opened).toEqual([`${ALL}?keyword=Never`])
+  })
+
+  it('用户填的 Cookie 也种进去，排在匿名 buvid 后面', async () => {
+    const browser = fakeBrowser((url) => ({ status: 200, text: url === SPI ? SPI_TEXT : JSON.stringify(ALL_RESULT) }))
+    await browser.client({ cookie: 'SESSDATA=abc123', fetch: browser.noFetch }).search('Never')
+    expect(browser.cookieNames[0]).toEqual(['buvid3', 'buvid4', 'b_nut', 'SESSDATA'])
+  })
+
+  it('页面上的 JSON 前面带了别的字（开了 JSON 查看器）也能解', async () => {
+    const browser = fakeBrowser((url) => ({ status: 200, text: url === SPI ? SPI_TEXT : `Pretty print\n${JSON.stringify(ALL_RESULT)}` }))
+    expect((await browser.client({ fetch: browser.noFetch }).search('Never'))[0]?.bvid).toBe('BV1xx411c7mD')
+  })
+
+  it('页面回 412：抛 -412、进入冷却，会话照样关掉；冷却期内不再开新会话', async () => {
+    const browser = fakeBrowser((url) =>
+      url === SPI ? { status: 200, text: SPI_TEXT } : { status: 412, text: '<title>出错啦! - bilibili.com</title>' },
+    )
+    const instance = browser.client({ fetch: browser.noFetch })
+    await expect(instance.search('Never')).rejects.toMatchObject({ code: -412 })
+    expect(browser.state).toEqual({ sessions: 1, closes: 1 })
+    await expect(instance.search('Gonna')).rejects.toMatchObject({ code: -352 })
+    expect(browser.state).toEqual({ sessions: 1, closes: 1 })
+  })
+
+  it('浏览器会话起不来、导航超时：都折成 BiliError，不往外面漏别的错', async () => {
+    const openPage: PageOpener = async () => {
+      throw new Error('启动浏览器超过 12 秒')
+    }
+    await expect(new BiliClient({ openPage, now: () => NOW }).search('Never')).rejects.toMatchObject({ name: 'BiliError', code: -1 })
+    const failingPage: PageOpener = async () => ({
+      open: async () => {
+        throw new Error('Navigation timeout of 15000 ms exceeded')
+      },
+      setCookies: async () => {},
+      close: async () => {},
+      shutdown: async () => {},
+    })
+    const instance = new BiliClient({ openPage: failingPage, now: () => NOW })
+    await expect(instance.search('Never')).rejects.toMatchObject({ name: 'BiliError', code: -1, message: expect.stringContaining('Navigation timeout') })
+  })
+
+  /** 一条「和浏览器断开」的错：真实实现里是 BrowserConnectionError，客户端只认 name */
+  function dropped(): Error {
+    const err = new Error('和浏览器的连接断了')
+    err.name = 'BrowserConnectionError'
+    return err
+  }
+
+  it('中途和浏览器断开（共享的浏览器被别的消息到点关了）：还掉页面，从头再来一遍', async () => {
+    let dropNext = true
+    const browser = fakeBrowser((url) => {
+      if (url !== SPI && dropNext) {
+        dropNext = false
+        throw dropped()
+      }
+      return { status: 200, text: url === SPI ? SPI_TEXT : JSON.stringify(ALL_RESULT) }
+    })
+    const instance = browser.client({ fetch: browser.noFetch })
+    expect(await instance.search('Never')).toEqual([ITEM])
+    // 第一遍在导航时断开：那次的页面先还回去（会话池一次只借一个人），第二遍重新拿
+    expect(browser.state).toEqual({ sessions: 2, closes: 2 })
+    expect(browser.opened).toEqual([SPI, `${ALL}?keyword=Never`, `${ALL}?keyword=Never`])
+  })
+
+  it('断开不止一次：只重来一遍，之后折成 BiliError，页面都还干净', async () => {
+    const browser = fakeBrowser((url) => {
+      if (url !== SPI) throw dropped()
+      return { status: 200, text: SPI_TEXT }
+    })
+    await expect(browser.client({ fetch: browser.noFetch }).search('Never')).rejects.toMatchObject({
+      name: 'BiliError',
+      code: -1,
+      message: expect.stringContaining('连接断了'),
+    })
+    expect(browser.state).toEqual({ sessions: 2, closes: 2 })
+  })
+
+  it('别的错（比如打不开地址）不重来', async () => {
+    const browser = fakeBrowser((url) => {
+      if (url !== SPI) throw new Error('打不开地址：net::ERR_NAME_NOT_RESOLVED')
+      return { status: 200, text: SPI_TEXT }
+    })
+    await expect(browser.client({ fetch: browser.noFetch }).search('Never')).rejects.toMatchObject({ name: 'BiliError', code: -1 })
+    expect(browser.state).toEqual({ sessions: 1, closes: 1 })
+  })
+
+  it('getVideo 经浏览器导航 view 地址；返回体里带 v_voucher 也算被拦', async () => {
+    let voucher = false
+    const browser = fakeBrowser((url) => ({ status: 200, text: url === SPI ? SPI_TEXT : JSON.stringify(voucher ? { code: 0, data: { v_voucher: 'voucher_x' } } : VIDEO_RESULT) }))
+    const instance = browser.client({ fetch: browser.noFetch })
+    expect((await instance.getVideo('BV1xx411c7mD'))?.title).toBe('【4K】Never Gonna Give You Up - Rick Astley')
+    expect(browser.opened.at(-1)).toBe(`${VIEW}?bvid=BV1xx411c7mD`)
+    voucher = true
+    await expect(instance.getVideo('BV1GJ411x7h7')).rejects.toMatchObject({ code: -352 })
+  })
+
+  it('短链解析不走浏览器：b23.tv 不被拦，直接 fetch 就行', async () => {
+    const browser = fakeBrowser(() => ({ status: 500, text: '' }))
+    const calls: string[] = []
+    const fetcher: Fetcher = async (url, init) => {
+      calls.push(`${init?.redirect} ${url}`)
+      return new Response(null, { status: 302, headers: { location: 'https://www.bilibili.com/video/BV1xx411c7mD' } })
+    }
+    expect(await browser.client({ fetch: fetcher }).resolveRef({ kind: 'short', url: 'https://b23.tv/aaa' })).toBe('BV1xx411c7mD')
+    expect(calls).toEqual(['manual https://b23.tv/aaa'])
+    expect(browser.state.sessions).toBe(0)
+  })
+
+  it('探针：记下访问方式、直接 fetch 的对照结果，四步都走浏览器', async () => {
+    const browser = fakeBrowser((url) => ({
+      status: 200,
+      text: url === SPI
+        ? SPI_TEXT
+        : JSON.stringify(url === ZONE ? { code: 0, data: { addr: '104.28.163.51', country: '香港', isp: 'cloudflare.com' } } : url.startsWith(ALL) ? ALL_RESULT : VIDEO_RESULT),
+    }))
+    const report = await browser.client({ fetch: async () => blocked412() }).probe()
+    expect(report.mode).toBe('browser')
+    expect(report.direct).toMatchObject({ ok: false, error: expect.stringContaining('412') })
+    expect(report.egress).toMatchObject({ ok: true, ip: '104.28.163.51' })
+    expect(report.boot).toMatchObject({ ok: true, buvid: true, cookies: 'buvid3 buvid4 b_nut' })
+    expect(report.search).toMatchObject({ ok: true, path: 'search/all/v2（经浏览器）' })
+    expect(report.view).toMatchObject({ ok: true })
   })
 })
 

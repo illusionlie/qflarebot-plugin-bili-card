@@ -12,6 +12,7 @@
  * Cloudflare 的真实出口没测过：装上之后先跑一次 probe()，别假设它一定通。
  */
 import type { Logger, ScopedKV } from '@qqbot/sdk'
+import type { JsonPage, PageOpener } from './browser.js'
 import { findBiliRef, hostOf, isBiliHost, type BiliRef } from './links.js'
 import { keyFromUrl, signWbi, type WbiKeys } from './wbi.js'
 
@@ -55,6 +56,8 @@ const PAGE_SCAN_BYTES = 200_000
 const BLOCKED_HTTP = -412
 /** 业务码：返回体里带 v_voucher（应用层拦的，要过人机验证）。Workers 过不了极验，只能当失败 */
 const BLOCKED_VOUCHER = -352
+/** 业务码：Browser Rendering 不给开浏览器（新开太频繁，或今天的时长额度用完了），错误信息里写明了是哪种 */
+export const BILI_BROWSER_BUSY = -429
 
 const BV_RE = /^BV[0-9A-Za-z]{10}$/
 const DURATION_RE = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})$/
@@ -108,7 +111,15 @@ export interface BiliOptions {
   now?: () => number
   /** 两次请求之间的最小间隔，默认 1500 毫秒；测试里设成 0 */
   paceMs?: number
+  /**
+   * 打开 Cloudflare 浏览器页面的工厂。给了它，B 站接口就全部经浏览器访问——
+   * Workers 直接 fetch 会被 B 站整个拒掉（见 browser.ts）。不给就是直接 fetch，只适合本机开发
+   */
+  openPage?: PageOpener
 }
+
+/** 插件用什么方式访问 B 站 */
+export type AccessMode = 'browser' | 'fetch'
 
 /** 探针里的一步：成了 ok=true，没成带 error，其余是这一步顺手记下的东西 */
 export interface ProbeStep {
@@ -121,20 +132,25 @@ export interface ProbeStep {
 /** 探针报告，每一步单独记成败，哪一步断了一眼能看出来 */
 export interface ProbeReport {
   time: string
+  mode: AccessMode
+  /** 经浏览器访问时，顺便记一下直接 fetch 的结果（Workers 上应当是被拦），给人对照用 */
+  direct: ProbeStep | null
   egress: ProbeStep
   boot: ProbeStep
   search: ProbeStep
   view: ProbeStep
 }
 
-/** B 站接口报的错。code 是业务码；HTTP 层出错时是状态码取负 */
+/** B 站接口报的错。code 是业务码；HTTP 层出错时是状态码取负。detail 是不带前缀的说明，给用户看的 */
 export class BiliError extends Error {
   readonly code: number
+  readonly detail: string
 
-  constructor(code: number, message: string) {
-    super(`B 站接口 code=${code}：${message}`)
+  constructor(code: number, detail: string) {
+    super(`B 站接口 code=${code}：${detail}`)
     this.name = 'BiliError'
     this.code = code
+    this.detail = detail
   }
 }
 
@@ -192,8 +208,10 @@ function isRecord(value: unknown): value is Json {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** 被拦、被限流，总之是「现在别再敲了」的那一类错。退避靠它识别 */
 function isBlocked(err: unknown): boolean {
-  return err instanceof BiliError && !(err instanceof CoolingDown) && (err.code === BLOCKED_HTTP || err.code === BLOCKED_VOUCHER)
+  if (!(err instanceof BiliError) || err instanceof CoolingDown) return false
+  return err.code === BLOCKED_HTTP || err.code === BLOCKED_VOUCHER || err.code === BILI_BROWSER_BUSY
 }
 
 function str(value: unknown): string {
@@ -380,16 +398,22 @@ export class BiliClient {
   }
 
   /** 面板配置每次请求都可能变，由插件在处理事件前同步进来 */
-  update(options: Pick<BiliOptions, 'cookie' | 'userAgent' | 'kv' | 'logger'>): void {
+  update(options: Pick<BiliOptions, 'cookie' | 'userAgent' | 'kv' | 'logger' | 'openPage'>): void {
     this.options.cookie = options.cookie
     this.userCookie = parseCookie(options.cookie ?? '')
     this.options.userAgent = options.userAgent
     this.options.kv = options.kv
     this.options.logger = options.logger
+    this.options.openPage = options.openPage
   }
 
   private get now(): number {
     return (this.options.now ?? defaultNow)()
+  }
+
+  /** 现在是经浏览器访问，还是直接 fetch */
+  get mode(): AccessMode {
+    return this.options.openPage ? 'browser' : 'fetch'
   }
 
   // ---------- 对外 ----------
@@ -401,7 +425,7 @@ export class BiliClient {
         `search:${page}:${keyword}`,
         TTL_SEARCH,
         async () => {
-          const items = await this.searchWithFallback(keyword, page)
+          const items = this.options.openPage ? await this.browserSearch(keyword) : await this.searchWithFallback(keyword, page)
           // 空结果不缓存：万一哪天 B 站被拦时也回空列表，缓存了就是半小时都搜不出来
           if (items.length === 0) throw new EmptyResult()
           return items
@@ -438,8 +462,11 @@ export class BiliClient {
   /**
    * 出口探针：从这只 Worker 所在的网络位置依次试「B 站看到的出口 IP → 拿密钥和 buvid → 搜索 → 查视频」，
    * 每一步单独记结果。Cloudflare 的真实出口只有部署之后才测得到，装上先跑一次这个。
+   *
+   * 查视频默认拿 BV1xx411c7mD（B 站自己的老视频，哪儿都看得到）。别用 Never Gonna Give You Up 那条 BV1GJ411x7h7：
+   * 2026-11-29 实测，Cloudflare 的出口在日本，那条视频因为版权地区限制回 -404，拿它当探针会误报「查视频不通」
    */
-  async probe(keyword = 'Never Gonna Give You Up Rick Astley', bvid = 'BV1GJ411x7h7'): Promise<ProbeReport> {
+  async probe(keyword = 'Never Gonna Give You Up Rick Astley', bvid = 'BV1xx411c7mD'): Promise<ProbeReport> {
     const step = async (run: (out: ProbeStep) => Promise<void>): Promise<ProbeStep> => {
       const out: ProbeStep = { ok: false, ms: 0 }
       const startedAt = Date.now()
@@ -457,21 +484,37 @@ export class BiliClient {
     this.blockLevel = 0
     this.blockedUntil = 0
     try {
+      // 经浏览器时顺手测一下直接 fetch：Workers 上它一定被拦，摆在报告里让人看明白为什么要绕浏览器
+      let direct: ProbeStep | null = null
+      if (this.options.openPage) {
+        direct = await step(async (out) => {
+          await this.plainJson<Json>(ZONE_URL, PAGE_REFERER, { bootstrap: true })
+          out.note = '居然通了'
+        })
+      }
       const egress = await step(async (out) => {
-        const zone = await this.getJson<Json>(ZONE_URL, PAGE_REFERER, { bootstrap: true })
+        const zone = await this.apiJson<Json>(ZONE_URL, PAGE_REFERER)
         if (zone.code !== 0 || !isRecord(zone.data)) throw new BiliError(zone.code ?? -1, zone.message ?? '')
         out.ip = zone.data.addr
         out.region = [str(zone.data.country), str(zone.data.province), str(zone.data.city)].filter(Boolean).join(' ')
         out.isp = zone.data.isp
       })
+      const viaBrowser = this.options.openPage !== undefined
       const boot = await step(async (out) => {
-        const fresh = await this.boot(true)
-        out.keys = fresh.imgKey !== ''
-        out.buvid = fresh.buvid3 !== ''
-        if (!fresh.buvid3) throw new BiliError(-1, '拿不到 buvid')
+        if (!viaBrowser) {
+          const fresh = await this.boot(true)
+          out.keys = fresh.imgKey !== ''
+          out.buvid = fresh.buvid3 !== ''
+          if (!fresh.buvid3) throw new BiliError(-1, '拿不到 buvid')
+          return
+        }
+        // 经浏览器时上一步已经顺路取过 buvid（取不到的话上一步就断了），这里只报一下会种哪些 Cookie
+        out.buvid = this.bootData?.buvid3 !== undefined && this.bootData.buvid3 !== ''
+        out.cookies = ['buvid3', 'buvid4', 'b_nut', ...this.userCookie.map(([name]) => name)].join(' ')
+        if (!out.buvid) throw new BiliError(-1, '拿不到 buvid')
       })
       const search = await step(async (out) => {
-        const items = await this.searchWithFallback(keyword, 1)
+        const items = viaBrowser ? await this.browserSearch(keyword) : await this.searchWithFallback(keyword, 1)
         out.path = this.lastSearchPath
         out.count = items.length
         out.first = items[0] ? { bvid: items[0].bvid, title: items[0].title, author: items[0].author } : null
@@ -483,7 +526,7 @@ export class BiliClient {
         out.title = video.title
         out.owner = video.owner
       })
-      return { time: new Date(this.now).toISOString(), egress, boot, search, view }
+      return { time: new Date(this.now).toISOString(), mode: this.mode, direct, egress, boot, search, view }
     } finally {
       this.probing = false
     }
@@ -537,7 +580,7 @@ export class BiliClient {
     const boot = await this.boot()
     if (!boot.imgKey) throw new BiliError(-1, '没有 wbi 密钥，签不了名')
     const query = signWbi({ search_type: 'video', keyword, page }, boot, Math.floor(this.now / 1000))
-    const json = await this.getJson<Json>(`${SIGNED_SEARCH_URL}?${query}`, SEARCH_REFERER)
+    const json = await this.apiJson<Json>(`${SIGNED_SEARCH_URL}?${query}`, SEARCH_REFERER)
     if (json.code !== 0) throw new BiliError(json.code ?? -1, json.message ?? '')
     return toItems(json.data)
   }
@@ -545,19 +588,127 @@ export class BiliClient {
   private async allSearch(keyword: string): Promise<SearchItem[]> {
     await this.boot().catch(() => null)
     const query = new URLSearchParams({ keyword })
-    const json = await this.getJson<Json>(`${ALL_SEARCH_URL}?${query}`, SEARCH_REFERER)
+    const json = await this.apiJson<Json>(`${ALL_SEARCH_URL}?${query}`, SEARCH_REFERER)
     if (json.code !== 0) throw new BiliError(json.code ?? -1, json.message ?? '')
     return toItems(json.data)
   }
 
+  /**
+   * 经浏览器时的搜索：不签名的综合搜索就够用，签名、密钥、换身份重试那一套都用不着。
+   * 每次调用开一个浏览器会话（约 5 秒，占 Browser Rendering 的时长额度），结果靠上层的缓存省着用。
+   */
+  private async browserSearch(keyword: string): Promise<SearchItem[]> {
+    this.assertNotBlocked()
+    this.lastSearchPath = ''
+    try {
+      // 空格编成 %20：真实出口上验证通过的就是这种写法，别换成 URLSearchParams（它编成 +）
+      const query = `keyword=${encodeURIComponent(keyword)}`
+      const json = await this.browserJson<Json>(`${ALL_SEARCH_URL}?${query}`)
+      if (json.code !== 0) throw new BiliError(json.code ?? -1, json.message ?? '')
+      this.searchSucceeded('search/all/v2（经浏览器）')
+      return toItems(json.data)
+    } catch (err) {
+      if (isBlocked(err)) this.tripBreaker()
+      this.options.logger?.warn('bili-card 经浏览器搜索失败', { error: describe(err) })
+      throw err
+    }
+  }
+
+  /** 按当前的方式（浏览器或直接 fetch）打一个 B 站接口，顺带把 v_voucher 这种软拦截识别出来 */
+  private async apiJson<T>(url: string, referer: string): Promise<ApiEnvelope<T>> {
+    const json = this.options.openPage ? await this.browserJson<T>(url) : await this.plainJson<T>(url, referer)
+    // 应用层的拦截长这样：HTTP 200、code 0，但 data 里只有一张「验证码」
+    if (isRecord(json.data) && typeof json.data.v_voucher === 'string') {
+      throw new BiliError(BLOCKED_VOUCHER, '被风控拦下，要求过人机验证')
+    }
+    return json
+  }
+
   private async fetchVideo(id: string, by: 'bvid' | 'aid' = 'bvid'): Promise<VideoInfo | null> {
-    const json = await this.getJson<Json>(`${VIEW_URL}?${by}=${encodeURIComponent(id)}`, PAGE_REFERER)
+    const json = await this.apiJson<Json>(`${VIEW_URL}?${by}=${encodeURIComponent(id)}`, PAGE_REFERER)
     if (json.code === -404) return null
     const data = json.data
     if (json.code !== 0 || !isRecord(data) || typeof data.bvid !== 'string') {
       throw new BiliError(json.code ?? -1, json.message ?? '')
     }
     return toVideo(data)
+  }
+
+  /**
+   * 经浏览器打一个接口：拿页面 → 种 Cookie（匿名 buvid + 用户填的）→ 导航到接口地址读 JSON → 还回去。
+   * Cookie 每次都现种：页面可能是刚接上别的 isolate 开的浏览器（那边的 Cookie 不知道还在不在），也可能是全新的浏览器。
+   *
+   * 中途和浏览器断开（别的 isolate 到点把共享的浏览器关了、平台把会话收走了）时从头再来一遍：
+   * 会话池已经把坏的那个换掉了，第二遍接上的就是新的
+   */
+  private async browserJson<T>(url: string): Promise<ApiEnvelope<T>> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.browserJsonOnce<T>(url)
+      } catch (err) {
+        if (attempt === 0 && err instanceof Error && err.name === 'BrowserConnectionError') continue
+        // 浏览器会话起不来、超时之类都折成 BiliError，调用方只认这一种错。
+        // 浏览器服务限流单列一个业务码：它和被 B 站拦截一样要退避，但该跟用户说清楚是额度的事
+        if (err instanceof BiliError) throw err
+        if (err instanceof Error && err.name === 'BrowserBusyError') throw new BiliError(BILI_BROWSER_BUSY, err.message)
+        throw new BiliError(-1, describe(err))
+      }
+    }
+  }
+
+  private async browserJsonOnce<T>(url: string): Promise<ApiEnvelope<T>> {
+    const open = this.options.openPage
+    if (!open) throw new BiliError(-1, '没有可用的浏览器')
+    this.assertNotBlocked()
+    let page: JsonPage | null = null
+    try {
+      page = await open()
+      const buvid = await this.browserBuvid(page)
+      await page.setCookies([
+        ['buvid3', buvid.buvid3],
+        ['buvid4', buvid.buvid4],
+        ['b_nut', String(buvid.b_nut)],
+        ...this.userCookie,
+      ])
+      const { status, text } = await page.open(url)
+      if (status === 412) throw new BiliError(BLOCKED_HTTP, 'HTTP 412')
+      if (status < 200 || status >= 300) throw new BiliError(-status, `HTTP ${status}`)
+      const start = text.indexOf('{')
+      if (start < 0) throw new BiliError(-1, '浏览器页面上没有 JSON')
+      try {
+        return JSON.parse(text.slice(start)) as ApiEnvelope<T>
+      } catch {
+        throw new BiliError(-1, '浏览器页面上的 JSON 解析不了')
+      }
+    } finally {
+      // 先把页面还回去再谈重试：会话池一次只借一个人，攥着旧页面去要新的会自己等自己
+      await page?.close()
+    }
+  }
+
+  /**
+   * 浏览器会话要用的匿名 buvid。它只是个 Cookie 值，拿一次就能反复用：
+   * 先看内存、再看 KV，都没有才在当前会话里导航到 spi 取一次（所以偶尔会多一次导航）
+   */
+  private async browserBuvid(page: JsonPage): Promise<Pick<Boot, 'buvid3' | 'buvid4' | 'b_nut'>> {
+    if (this.bootData === null) {
+      const stored = await this.readBoot(this.now)
+      if (stored) this.bootData = stored
+    }
+    const cached = this.bootData
+    if (cached && cached.buvid3 && this.now - cached.at < BOOT_MEMORY_TTL) return cached
+
+    const { status, text } = await page.open(SPI_URL)
+    if (status !== 200) throw new BiliError(status === 412 ? BLOCKED_HTTP : -status, `取 buvid 时 HTTP ${status}`)
+    const start = text.indexOf('{')
+    if (start < 0) throw new BiliError(-1, 'spi 页面上没有 JSON')
+    const data = (JSON.parse(text.slice(start)) as ApiEnvelope<Json>).data
+    const buvid3 = str(data?.b_3)
+    if (!buvid3) throw new BiliError(-1, 'spi 里没有 buvid3')
+    const fresh: Boot = { imgKey: '', subKey: '', buvid3, buvid4: str(data?.b_4), b_nut: Math.floor(this.now / 1000), at: this.now }
+    this.bootData = fresh
+    await this.saveBoot(fresh)
+    return fresh
   }
 
   // ---------- 被拦之后 ----------
@@ -629,7 +780,7 @@ export class BiliClient {
 
   /** nav 在未登录时回 code=-101，但 wbi_img 照样给，所以不看 code */
   private async fetchKeys(): Promise<WbiKeys | null> {
-    const json = await this.getJson<Json>(NAV_URL, PAGE_REFERER, { bootstrap: true })
+    const json = await this.plainJson<Json>(NAV_URL, PAGE_REFERER, { bootstrap: true })
     const wbi = json.data?.wbi_img
     if (!isRecord(wbi)) return null
     const img = keyFromUrl(str(wbi.img_url))
@@ -638,7 +789,7 @@ export class BiliClient {
   }
 
   private async fetchBuvid(): Promise<Pick<Boot, 'buvid3' | 'buvid4' | 'b_nut'> | null> {
-    const json = await this.getJson<Json>(SPI_URL, PAGE_REFERER, { bootstrap: true })
+    const json = await this.plainJson<Json>(SPI_URL, PAGE_REFERER, { bootstrap: true })
     const buvid3 = str(json.data?.b_3)
     if (!buvid3) return null
     return { buvid3, buvid4: str(json.data?.b_4), b_nut: Math.floor(this.now / 1000) }
@@ -719,7 +870,11 @@ export class BiliClient {
 
   // ---------- 请求 ----------
 
-  private async getJson<T>(url: string, referer: string, options?: RequestOptions): Promise<ApiEnvelope<T>> {
+  /**
+   * 直接 fetch 拿 JSON。Workers 上 B 站会整个拒掉这种方式（见 browser.ts），
+   * 所以它只在两种场合出场：本机开发（没有浏览器绑定时），以及经浏览器时的探针对照
+   */
+  private async plainJson<T>(url: string, referer: string, options?: RequestOptions): Promise<ApiEnvelope<T>> {
     const response = await this.request(url, referer, 'follow', options)
     if (!response.ok) {
       await discard(response)
@@ -727,23 +882,18 @@ export class BiliClient {
       throw new BiliError(response.status === 412 ? BLOCKED_HTTP : -response.status, `HTTP ${response.status}`)
     }
     const text = await response.text()
-    let json: ApiEnvelope<T>
     try {
-      json = JSON.parse(text) as ApiEnvelope<T>
+      return JSON.parse(text) as ApiEnvelope<T>
     } catch {
       throw new BiliError(-1, '返回的不是 JSON')
     }
-    // 应用层的拦截长这样：HTTP 200、code 0，但 data 里只有一张「验证码」
-    if (isRecord(json.data) && typeof json.data.v_voucher === 'string') {
-      throw new BiliError(BLOCKED_VOUCHER, '被风控拦下，要求过人机验证')
-    }
-    return json
   }
 
   private async request(url: string, referer: string, redirect: Redirect, options: RequestOptions = {}): Promise<Response> {
     const host = hostOf(url)
     const toBili = isBiliHost(host)
-    if (toBili && !options.bootstrap) {
+    // 经浏览器时这里只剩短链解析之类的杂活：不碰启动数据，也不受接口的退避影响
+    if (toBili && !options.bootstrap && !this.options.openPage) {
       this.assertNotBlocked()
       // 机房 IP 上「浏览器 UA 却不带 buvid3」是必拦的：先确保 buvid 到手（拿不到也照发，聊胜于无）
       if (this.bootData === null) await this.boot().catch(() => null)

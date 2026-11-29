@@ -3,7 +3,10 @@ import { createMockContext, createMockSession, runCommand } from '@qqbot/sdk/tes
 import { deliverReply, normalizePlugin } from '@qqbot/sdk'
 import type { PluginDefinition } from '@qqbot/sdk'
 import type { MockSession, MockSessionOptions } from '@qqbot/sdk/testing'
+import type { ScopedDB } from '@qqbot/sdk'
+import type { BrowserSession, JsonPage } from './browser.js'
 import type { Config } from './index.js'
+import { missingDb, sqliteDb } from './test-helpers.js'
 
 // 插件入口自己 new 客户端，没给测试留注入口。这里把构造替换成「请求之间不等间隔」的版本，
 // 否则每个走网络的用例都要真等 1.5 秒
@@ -16,6 +19,51 @@ vi.mock('./bilibili.js', async (importOriginal) => {
   }
   return { ...actual, BiliClient: FastClient }
 })
+
+/** 浏览器模式的替身：launchSession / connectSession 不去真的起浏览器，只记下开过哪些地址、接过哪些会话 */
+const fakeBrowser = {
+  opened: [] as string[],
+  /** 新开了几次浏览器 */
+  sessions: 0,
+  /** 接上过哪些会话（别的消息开好、登记在 D1 里的） */
+  joins: [] as string[],
+  /** 还回去几次（只断通道） */
+  closes: 0,
+  /** 连浏览器一起关掉几次 */
+  shuts: 0,
+  /** 浏览器页面的状态码，用例可以改成 412 之类 */
+  status: 200,
+  /** 每个用例自己决定浏览器页面上是什么 */
+  respond: (_url: string): unknown => ({ code: -1, message: '用例没安排这个页面' }),
+  page(): JsonPage {
+    return {
+      async open(url) {
+        fakeBrowser.opened.push(url)
+        return { status: fakeBrowser.status, text: JSON.stringify(fakeBrowser.respond(url)) }
+      },
+      async setCookies() {},
+      async close() {
+        fakeBrowser.closes += 1
+      },
+      async shutdown() {
+        fakeBrowser.shuts += 1
+      },
+    }
+  },
+}
+// 浏览器模块只替掉「真的去开浏览器 / 接浏览器」的那两个函数；会话池用真的，才能测到「同一件事里复用会话」和 D1 协调
+vi.mock('./browser.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./browser.js')>()),
+  launchSession: async (): Promise<BrowserSession> => {
+    fakeBrowser.sessions += 1
+    return { sessionId: `sess-${fakeBrowser.sessions}`, page: fakeBrowser.page() }
+  },
+  connectSession: async (_binding: unknown, sessionId: string): Promise<JsonPage> => {
+    fakeBrowser.joins.push(sessionId)
+    return fakeBrowser.page()
+  },
+  readBrowserLimits: async () => ({ activeSessions: 1, usedSeconds: 123 }),
+}))
 
 /** 插件的客户端和冷却表都是模块级单例、自带缓存，所以每个用例都重新加载一遍，拿到干净的状态 */
 let plugin: PluginDefinition<Config>
@@ -93,12 +141,27 @@ const EVENTS = {
   'qq.c2c.message': 'C2C_MESSAGE_CREATE',
 } as const
 
-/** 以某种事件触发插件的事件处理器，返回记录了出站行为的 session */
-async function fire(event: keyof typeof EVENTS, options: MockSessionOptions = {}, config: Partial<Config> = {}): Promise<MockSession> {
+/**
+ * 以某种事件触发插件的事件处理器，返回记录了出站行为的 session。
+ * withBrowser = 机器人绑了 Browser Rendering；db = 注入一个 D1 替身（不给就是没绑 D1）
+ */
+async function fire(
+  event: keyof typeof EVENTS,
+  options: MockSessionOptions = {},
+  config: Partial<Config> = {},
+  withBrowser = false,
+  db?: ScopedDB,
+): Promise<MockSession> {
   const rule = normalizePlugin(plugin).events.find((item) => item.event.includes(event))
   if (!rule) throw new Error(`插件没有监听 ${event}`)
   const session = createMockSession({ event, rawType: EVENTS[event], content: '', atMe: false, ...options })
-  const ctx = createMockContext(plugin, { config: { ...plugin.defaultConfig, ...config } as Config })
+  // 替身里的 waitUntil 是空的，「过一会儿再关浏览器」不会被托付出去；所以浏览器模式下默认用完立刻关，断言才落得到实处
+  // （有 D1 时最少也留 5 秒，那种情况下的清扫在这里跑不到）
+  const ctx = createMockContext(plugin, {
+    config: { ...plugin.defaultConfig, ...(withBrowser ? { browserIdleSeconds: 0 } : {}), ...config } as Config,
+    ...(withBrowser ? { browser: {} as never } : {}),
+    ...(db ? { db } : {}),
+  })
   await deliverReply(session, await rule.handler({ session, ctx }))
   return session
 }
@@ -296,8 +359,8 @@ describe('命令', () => {
     expect(silent.replies).toEqual([])
   })
 
-  it('/bili test 探针只给 Bot 管理员用，报告里四步都有', async () => {
-    network((url) => {
+  it('/bili test 探针只给 Bot 管理员用，但别人发它也能得到一句提示，不是彻底没反应；报告里四步都有', async () => {
+    const urls = network((url) => {
       const boot = bootstrap(url)
       if (boot) return boot
       if (url === ZONE) return json({ code: 0, data: { addr: '104.21.5.9', country: '日本', province: '东京都', city: '东京', isp: 'Cloudflare' } })
@@ -305,7 +368,16 @@ describe('命令', () => {
       if (url.startsWith(VIEW)) return json(VIDEO_RESULT)
       return undefined
     })
-    expect(normalizePlugin(plugin).commands.find((command) => command.name === 'bili test')?.permission).toBe('bot_admin')
+    const command = normalizePlugin(plugin).commands.find((item) => item.name === 'bili test')!
+    // 权限不写在 permission 上：框架对权限不足的命令是静默跳过的，连 /bili 都会跟着被丢掉
+    expect(command.permission).toBeUndefined()
+    expect(command.panelOnlyAdmin).toBe(true)
+
+    const outsider = await runCommand(plugin, 'bili test', '')
+    expect(outsider.replies).toHaveLength(1)
+    expect(String(outsider.replies[0])).toContain('面板「设置 → 权限」')
+    expect(urls).toEqual([])
+
     const session = await runCommand(plugin, 'bili test', '', { session: { isBotAdmin: true } })
     const report = String(session.replies[0])
     expect(report).toContain('🩺 bili-card 探针')
@@ -315,11 +387,131 @@ describe('命令', () => {
   })
 })
 
+describe('Browser Rendering 模式', () => {
+  const spiPage = { code: 0, data: { b_3: 'browser-infoc', b_4: 'browser4-infoc' } }
+  const allPage = { code: 0, data: { result: [{ result_type: 'video', data: [VIDEO_ROW] }] } }
+  const zonePage = { code: 0, data: { addr: '104.28.163.51', country: '香港', city: '', isp: 'cloudflare.com' } }
+  /** 实测：Workers 直接 fetch B 站，任何接口都是这个 412 页面 */
+  const blockedPage = () => new Response('<title>出错啦! - bilibili.com</title>', { status: 412 })
+  const noDirectFetch = () => {
+    throw new Error('浏览器模式下不该直接 fetch B 站接口')
+  }
+
+  beforeEach(() => {
+    fakeBrowser.opened = []
+    fakeBrowser.sessions = 0
+    fakeBrowser.joins = []
+    fakeBrowser.closes = 0
+    fakeBrowser.shuts = 0
+    fakeBrowser.status = 200
+    fakeBrowser.respond = () => ({ code: -1, message: '用例没安排这个页面' })
+  })
+
+  it('机器人绑了浏览器：卡片 → 经浏览器搜综合搜索 → 回复；全程不直接 fetch B 站接口', async () => {
+    const urls = network(noDirectFetch)
+    fakeBrowser.respond = (url) => (url === SPI ? spiPage : url.startsWith(ALL) ? allPage : { code: -1 })
+    const session = await fire('qq.group.message', { targetId: 'g-browser', raw: textCard() }, {}, true)
+    expect(session.replies).toEqual([{ quote: true, text: expect.stringContaining(`🎬 ${TITLE}\nUP：UP主｜4:06`) }])
+    expect(fakeBrowser.opened).toEqual([SPI, `${ALL}?keyword=${encodeURIComponent(TITLE)}`])
+    // 用完（这里设成不留空闲）就把浏览器关掉
+    expect(fakeBrowser).toMatchObject({ sessions: 1, shuts: 1 })
+    expect(urls).toEqual([])
+  })
+
+  it('没绑浏览器、直接 fetch 被拦：默认沉默；开了提示就说清楚要绑 Browser Rendering', async () => {
+    network(blockedPage)
+    const silent = await fire('qq.group.message', { targetId: 'g-412', raw: textCard() })
+    expect(silent.replies).toEqual([])
+    const loud = await fire('qq.group.message', { targetId: 'g-412-loud', raw: textCard() }, { replyOnMiss: true })
+    expect(loud.replies).toEqual(['🤔 没认出这个视频（被 B 站拦了：机器人没有绑定 Browser Rendering，而 Workers 直接访问 B 站会被整个拒掉（见插件 README））'])
+  })
+
+  it('绑了浏览器但被拦、进入冷却：默认沉默；开了提示就说「过一会儿再试」，冷却期内不再开浏览器', async () => {
+    network(noDirectFetch)
+    fakeBrowser.status = 412
+    const silent = await fire('qq.group.message', { targetId: 'g-browser-412', raw: textCard() }, {}, true)
+    expect(silent.replies).toEqual([])
+    expect(fakeBrowser).toMatchObject({ sessions: 1, shuts: 1 })
+
+    const loud = await fire('qq.group.message', { targetId: 'g-browser-412-loud', raw: textCard() }, { replyOnMiss: true }, true)
+    expect(loud.replies).toEqual(['🤔 没认出这个视频（被 B 站风控拦了，过一会儿再试）'])
+    expect(fakeBrowser.sessions).toBe(1)
+  })
+
+  it('绑了浏览器也有 D1：第二条消息接上第一条开好的浏览器，不新开（各条消息多半落在不同的 isolate 里）', async () => {
+    network(noDirectFetch)
+    const OTHER = '另一个完全不同的视频标题'
+    // 搜什么词就回一条同名的结果：两张卡片的标题不同，第二条消息才不会吃客户端的搜索缓存
+    fakeBrowser.respond = (url) => {
+      if (url === SPI) return spiPage
+      if (!url.startsWith(ALL)) return { code: -1 }
+      const keyword = decodeURIComponent(url.slice(url.indexOf('keyword=') + 'keyword='.length))
+      return { code: 0, data: { result: [{ result_type: 'video', data: [{ ...VIDEO_ROW, title: keyword }] }] } }
+    }
+    const db = sqliteDb()
+    const first = await fire('qq.group.message', { targetId: 'g-d1-1', raw: textCard() }, {}, true, db)
+    expect(first.replies).toHaveLength(1)
+    expect(fakeBrowser.sessions).toBe(1)
+    // 开出来的会话登记进了 D1
+    expect(await db.first('SELECT session_id FROM {browser}')).toEqual({ session_id: 'sess-1' })
+
+    const second = await fire('qq.group.message', { targetId: 'g-d1-2', raw: textCard(OTHER) }, {}, true, db)
+    expect(second.replies).toHaveLength(1)
+    expect(fakeBrowser).toMatchObject({ sessions: 1, joins: ['sess-1'] })
+    // 有 D1 时不清扫就不关浏览器（替身的 waitUntil 是空的，清扫跑不到）：留给下一条消息接
+    expect(fakeBrowser.shuts).toBe(0)
+  })
+
+  it('/bili test：写明访问方式、额度，把直接 fetch 的对照结果摆在最前面', async () => {
+    network(blockedPage)
+    fakeBrowser.respond = (url) => (url === SPI ? spiPage : url === ZONE ? zonePage : url.startsWith(ALL) ? allPage : VIDEO_RESULT)
+    const session = await runCommand(plugin, 'bili test', '', {
+      session: { isBotAdmin: true },
+      ctx: { browser: {} as never, config: { ...plugin.defaultConfig, browserIdleSeconds: 0 } as Config },
+    })
+    const report = String(session.replies[0])
+    expect(report).toContain('访问方式：经 Browser Rendering（浏览器）')
+    expect(report).toContain('浏览器会话：这次新开的；没有 D1，每条消息各开各的，连着来会撞限流')
+    expect(report).toContain('Browser Rendering 额度：今天已用 123 秒（免费版每天 600 秒，全机器人共用），此刻开着 1 个浏览器')
+    expect(report).toContain('对照：直接 fetch：✗')
+    expect(report).toContain('B 站看到的出口：✓ ip=104.28.163.51')
+    expect(report).toContain('搜索：✓ path=search/all/v2（经浏览器）')
+    expect(report).toContain('查视频：✓')
+  })
+
+  it('/bili test 有 D1：写明全机器人共用一个浏览器', async () => {
+    network(blockedPage)
+    fakeBrowser.respond = (url) => (url === SPI ? spiPage : url === ZONE ? zonePage : url.startsWith(ALL) ? allPage : VIDEO_RESULT)
+    const session = await runCommand(plugin, 'bili test', '', {
+      session: { isBotAdmin: true },
+      ctx: { browser: {} as never, db: sqliteDb(), config: { ...plugin.defaultConfig, browserIdleSeconds: 0 } as Config },
+    })
+    expect(String(session.replies[0])).toContain('浏览器会话：这次新开的；开着的那一个全机器人共用（D1 已接上）')
+  })
+
+  it('BV 号到手但视频信息查不到：链接照样给，并说明详情没查到', async () => {
+    network(noDirectFetch)
+    fakeBrowser.respond = (url) => (url === SPI ? spiPage : { code: -412, message: '请求被拦截' })
+    const session = await fire(
+      'qq.group.message',
+      { targetId: 'g-view-fail', raw: { ...textCard(), ark_data: { ark_type: 'miniapp', fields: { title: TITLE, source: '哔哩哔哩', bvid: 'BV1xx411c7mD' } } } },
+      { quote: false },
+      true,
+    )
+    expect(session.replies).toHaveLength(1)
+    const reply = String(session.replies[0])
+    expect(reply).toContain(`🎬 ${TITLE}`)
+    expect(reply).toContain('🔗 https://www.bilibili.com/video/BV1xx411c7mD')
+    expect(reply).toContain('链接是准的，但视频信息没查到')
+    expect(fakeBrowser.shuts).toBe(1)
+  })
+})
+
 describe('插件定义', () => {
   it('名字、权限、事件与路由都登记了', () => {
     expect(plugin.name).toBe('bili-card')
-    expect(plugin.permissions).toEqual(['net', 'kv'])
-    expect(plugin.apiVersion).toBe(1)
+    expect(plugin.permissions).toEqual(['net', 'kv', 'db'])
+    expect(plugin.apiVersion).toBe(4)
     expect(normalizePlugin(plugin).events.map((rule) => rule.event)).toEqual([
       ['qq.group.message'],
       ['qq.group.at_message'],
@@ -335,6 +527,17 @@ describe('插件定义', () => {
     const response = await route.handler({ ctx, request: new Request('https://bot.example.com/p/bili-card/probe'), params: {}, authenticated: true })
     const report = (await response.json()) as { egress: { ip: string; ok: boolean }; search: { ok: boolean } }
     expect(report).toMatchObject({ egress: { ip: '1.2.3.4', ok: true }, search: { ok: true } })
+  })
+
+  it('onInstall 建那张登记浏览器会话的表；机器人没绑 D1 也不算装失败', async () => {
+    const db = sqliteDb()
+    await plugin.hooks!.onInstall!(createMockContext(plugin, { db }))
+    expect(await db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'p_bili_card_browser'")).toEqual([{ name: 'p_bili_card_browser' }])
+    // 再装一次（升级）也是空操作
+    await plugin.hooks!.onInstall!(createMockContext(plugin, { db }))
+
+    const broken = createMockContext(plugin, { db: missingDb() })
+    await expect(plugin.hooks!.onInstall!(broken)).resolves.toBeUndefined()
   })
 
   it('默认配置和 schema 对得上，每个配置项都有默认值', () => {

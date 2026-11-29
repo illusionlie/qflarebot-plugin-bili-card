@@ -12,7 +12,17 @@ import { isCardLike, readCard, readQuotedCard, type CardInfo } from './card.js'
 import { findBiliRef, type BiliRef } from './links.js'
 import { pickBest, type MatchMode } from './match.js'
 import { decodeEntities, formatCount, formatDate, formatDuration, normalizeTitle, searchKeywords, stripTags } from './text.js'
-import { BiliClient, BiliError, type ProbeReport, type ProbeStep, type SearchItem, type VideoInfo } from './bilibili.js'
+import {
+  BILI_BROWSER_BUSY,
+  BiliClient,
+  BiliError,
+  type ProbeReport,
+  type ProbeStep,
+  type SearchItem,
+  type VideoInfo,
+} from './bilibili.js'
+import { BrowserPool, connectSession, launchSession, readBrowserLimits, type BrowserLimits, type BrowserSource } from './browser.js'
+import { ensureSessionTable, TableSessionStore, type SessionDb, type SessionStore } from './store.js'
 
 export interface Config {
   /** card = 只认小程序卡片（默认）；card+link = 聊天里直接贴的 B 站链接、b23 短链、BV 号也认 */
@@ -31,8 +41,10 @@ export interface Config {
   debugEcho: boolean
   /** 可选的 B 站 Cookie 整串，带上 SESSDATA 能明显提高搜索成功率 */
   cookie: string
-  /** 可选的 User-Agent，留空用实测通过的那串桌面 Chrome */
+  /** 可选的 User-Agent，留空用浏览器自己报的那串（抹掉 Headless 字样） */
   userAgent: string
+  /** 用完浏览器之后再留多少秒接住连着来的卡片；0 = 用完立刻关（有 D1 时最少 5 秒）。见 browser.ts 里的取舍 */
+  browserIdleSeconds: number
 }
 
 const defaultConfig: Config = {
@@ -45,6 +57,7 @@ const defaultConfig: Config = {
   debugEcho: false,
   cookie: '',
   userAgent: '',
+  browserIdleSeconds: 20,
 }
 
 const configSchema: JsonSchema = {
@@ -110,8 +123,19 @@ const configSchema: JsonSchema = {
     userAgent: {
       type: 'string',
       title: 'User-Agent（可选）',
-      description: '留空用内置的桌面 Chrome UA。B 站风控认的是「像不像浏览器」，别填成 curl 之类的',
+      description: '留空用浏览器自己报的那串（抹掉 Headless 字样，平台和版本都对得上）。B 站风控认的是「像不像浏览器」，别填成 curl 之类的',
       default: '',
+    },
+    browserIdleSeconds: {
+      type: 'integer',
+      title: '用完浏览器后再留多少秒',
+      description:
+        'B 站接口全部经 Cloudflare 的 Browser Rendering 访问。免费版每 20 秒才许新开一个浏览器、每天共 10 分钟时长，' +
+        '而留着的每一秒都算时长。默认留 20 秒：连着来的卡片直接复用、不用等；调小省额度，但隔一小会儿再来的卡片可能要等限流过去才回。' +
+        '机器人有 D1 时开着的浏览器全机器人共用一个，最少按 5 秒留；没有 D1 时每条消息各开各的',
+      default: 20,
+      minimum: 0,
+      maximum: 25,
     },
   },
 }
@@ -125,6 +149,33 @@ const SEARCH_BUDGET_MS = 15_000
 /** QQ 单条消息有长度上限，调试回显按这个切段 */
 const ECHO_CHUNK = 900
 const ECHO_LIMIT = 1800
+
+/**
+ * 这一次请求的浏览器会话池：整个机器人最多留一个浏览器，谁要用都找它（原因见 browser.ts）。
+ * 每次请求在 useClient 里新建：页面、D1 绑定、waitUntil 都只属于那一次请求，跨消息的共享靠 D1 里的那一行
+ */
+let browserPool: BrowserPool | null = null
+/** 那张登记浏览器会话的表在不在：每个 isolate 只确认一次。没绑 D1 的机器人上 ctx.db 的方法个个都抛，所以这也顺带回答了「D1 能不能用」 */
+let tableReady: Promise<void> | null = null
+
+/** D1 能不能用。探针报告里写一句，省得让人猜 */
+function dbUsable(): Promise<boolean> {
+  return tableReady ? tableReady.then(() => true, () => false) : Promise.resolve(false)
+}
+
+/** 这一次请求的会话登记处；D1 用不了就回 null（会话池退回只在这条消息里复用） */
+function sessionStoreFor(db: SessionDb): Promise<SessionStore | null> {
+  const ready = (tableReady ??= ensureSessionTable(db).catch((err: unknown) => {
+    // 这次没确认成（D1 抽风之类），下一条消息再试
+    tableReady = null
+    throw err
+  }))
+  return ready.then(
+    // 绑死这一次请求的 ctx.db：清扫在这次请求的 waitUntil 里跑，得用它自己的那一份
+    () => new TableSessionStore(db, ready),
+    () => null,
+  )
+}
 
 /** 回复时用得上的视频信息：查接口拿到的，或退而求其次从搜索结果里拿的 */
 interface VideoSummary {
@@ -146,6 +197,8 @@ interface Resolved {
   match?: { exact: boolean; truncated: boolean }
   /** B 站已经查不到这个视频（稿件删了或不可见），只有链接能给 */
   gone?: boolean
+  /** 给用户看的补充说明，比如「链接是准的，但视频信息没查到」 */
+  note?: string
 }
 
 type Outcome = { ok: true; resolved: Resolved } | { ok: false; reason: string; detail?: string }
@@ -185,22 +238,63 @@ function describeRef(ref: BiliRef): string {
   }
 }
 
-/** 每次处理事件前把这次请求的上下文同步给客户端：配置和 KV 都是按请求注入的 */
+/** 每次处理事件前把这次请求的上下文同步给客户端：配置、KV、浏览器绑定都是按请求注入的 */
 function useClient(ctx: PluginContext<Config>): Config {
-  client.update({ cookie: ctx.config.cookie, userAgent: ctx.config.userAgent, kv: ctx.kv, logger: ctx.logger })
+  const browser = ctx.browser
+  browserPool = null
+  // 绑了 Browser Rendering 就经浏览器访问 B 站——Workers 直接 fetch 会被 B 站整个拒掉
+  if (browser) {
+    const userAgent = ctx.config.userAgent
+    browserPool = new BrowserPool({
+      idleMs: Math.max(0, ctx.config.browserIdleSeconds) * 1000,
+      // 「过一会儿再关浏览器」要托付给运行时：响应回去之后，普通的定时器不保证还会执行
+      hold: (task) => ctx.waitUntil(task),
+      store: sessionStoreFor(ctx.db),
+      launch: () => launchSession(browser, userAgent),
+      join: (sessionId) => connectSession(browser, sessionId, userAgent),
+    })
+  }
+  const pool = browserPool
+  client.update({
+    cookie: ctx.config.cookie,
+    userAgent: ctx.config.userAgent,
+    kv: ctx.kv,
+    logger: ctx.logger,
+    openPage: pool ? () => pool.acquire() : undefined,
+  })
   return ctx.config
+}
+
+/** 接口出错时给用户看的一句话。被 B 站拦、浏览器限流是最常见的两种，直接说该怎么办 */
+function failure(err: unknown): { reason: string; detail?: string } {
+  const detail = describeError(err)
+  if (err instanceof BiliError && err.code === BILI_BROWSER_BUSY) return { reason: err.detail, detail }
+  if (err instanceof BiliError && (err.code === -412 || err.code === -352)) {
+    return client.mode === 'browser'
+      ? { reason: '被 B 站风控拦了，过一会儿再试', detail }
+      : { reason: '被 B 站拦了：机器人没有绑定 Browser Rendering，而 Workers 直接访问 B 站会被整个拒掉（见插件 README）', detail }
+  }
+  return { reason: '查询 B 站接口失败', detail }
 }
 
 /** 顺着卡片里的线索拿视频：BV 号、短链、网页、中转页 */
 async function resolveByRef(ref: BiliRef): Promise<Outcome> {
+  let bvid: string | null
   try {
-    const bvid = await client.resolveRef(ref)
-    if (!bvid) return { ok: false, reason: '链接里跟不到 B 站视频' }
+    bvid = await client.resolveRef(ref)
+  } catch (err) {
+    return { ok: false, ...failure(err) }
+  }
+  if (!bvid) return { ok: false, reason: '链接里跟不到 B 站视频' }
+
+  // BV 号已经到手，查详情只是锦上添花：查不到也把链接给出去，别让人空手而归
+  try {
     const video = await client.getVideo(bvid)
     if (!video) return { ok: true, resolved: { video: { bvid, title: '', owner: '', duration: 0, pubdate: 0, view: null }, how: 'link', ties: 1, gone: true } }
     return { ok: true, resolved: { video: summaryFromVideo(video), how: 'link', ties: 1 } }
   } catch (err) {
-    return { ok: false, reason: '查询 B 站接口失败', detail: describeError(err) }
+    const { detail } = failure(err)
+    return { ok: true, resolved: { video: { bvid, title: '', owner: '', duration: 0, pubdate: 0, view: null }, how: 'link', ties: 1, note: `链接是准的，但视频信息没查到（${detail}）` } }
   }
 }
 
@@ -208,8 +302,8 @@ async function resolveByRef(ref: BiliRef): Promise<Outcome> {
 async function resolveCard(card: CardInfo, mode: MatchMode, startedAt: number): Promise<Outcome> {
   if (card.ref) {
     const byRef = await resolveByRef(card.ref)
-    // 线索跟不通不算完，标题还能搜；只有接口整体出错才就此打住
-    if (byRef.ok || byRef.detail !== undefined) return byRef
+    // 线索跟不通不算完，标题还能搜
+    if (byRef.ok) return byRef
   }
   if (!card.title) return { ok: false, reason: '卡片上既没有标题，也没有能用的链接' }
 
@@ -218,7 +312,7 @@ async function resolveCard(card: CardInfo, mode: MatchMode, startedAt: number): 
       if (Date.now() - startedAt > SEARCH_BUDGET_MS) return { ok: false, reason: '搜索超时了', detail: keyword }
       const picked = pickBest(card, await client.search(keyword), mode)
       if (picked === null) continue
-      // 搜索结果里标题、UP 主、时长、播放量都有，不用再查一次 view：少一个请求就少一次撞风控的机会
+      // 搜索结果里标题、UP 主、时长、播放量都有，不用再查一次 view：省一次请求，也省一笔浏览器额度
       return {
         ok: true,
         resolved: {
@@ -231,7 +325,7 @@ async function resolveCard(card: CardInfo, mode: MatchMode, startedAt: number): 
     }
     return { ok: false, reason: 'B 站没搜到标题对得上的视频', detail: card.title }
   } catch (err) {
-    return { ok: false, reason: '查询 B 站接口失败', detail: describeError(err) }
+    return { ok: false, ...failure(err) }
   }
 }
 
@@ -247,6 +341,7 @@ function formatReply(resolved: Resolved, fallbackTitle: string, config: Config):
 
   const notes: string[] = []
   if (resolved.gone) notes.push('B 站已经查不到这个视频的信息，稿件可能没了')
+  if (resolved.note) notes.push(resolved.note)
   if (resolved.match?.truncated) notes.push('卡片上的标题不完整，是按开头对上的')
   if (resolved.match && !resolved.match.exact && !resolved.match.truncated) notes.push('只是标题相近，可能不准')
   if (resolved.ties > 1) notes.push(`B 站有 ${resolved.ties} 个同名视频，这是排在最前的；不对的话把链接发我`)
@@ -354,8 +449,28 @@ async function searchByKeyword(keyword: string, config: Config): Promise<string>
   }
 }
 
+/** 探针里关于浏览器的几句题外话：这次是怎么拿到会话的、今天的额度用了多少 */
+interface BrowserNotes {
+  limits: BrowserLimits | null
+  /** 这条消息的浏览器是接了别的消息开好的，还是新开的 */
+  source: BrowserSource | null
+  /** D1 接上了没有：接上了浏览器会话才能在各条消息之间共用 */
+  shared: boolean
+}
+
+/** 免费版 Browser Rendering 每天的浏览器时长，全机器人共用 */
+const FREE_BROWSER_SECONDS = 600
+
+/** 探针之外再带上浏览器的信息：额度、会话来源、D1 接没接上。出问题时先看这几行 */
+async function browserNotes(ctx: PluginContext<Config>): Promise<BrowserNotes> {
+  const pool = browserPool
+  if (!pool || !ctx.browser) return { limits: null, source: null, shared: false }
+  const [limits, shared] = await Promise.all([readBrowserLimits(ctx.browser).catch(() => null), dbUsable()])
+  return { limits, shared, source: pool.source }
+}
+
 /** 探针报告 → 聊天里看得懂的一段话。哪一步断了就标在哪一步 */
-function formatProbe(report: ProbeReport): string {
+function formatProbe(report: ProbeReport, browser: BrowserNotes): string {
   const line = (label: string, step: ProbeStep): string => {
     if (!step.ok) return `${label}：✗ ${step.error ?? '失败'}（${step.ms}ms）`
     const detail = Object.entries(step)
@@ -364,22 +479,41 @@ function formatProbe(report: ProbeReport): string {
       .join('  ')
     return `${label}：✓ ${detail}（${step.ms}ms）`
   }
-  return [
+  const lines = [
     `🩺 bili-card 探针（${report.time}）`,
-    line('B 站看到的出口', report.egress),
-    line('密钥 / buvid', report.boot),
-    line('搜索', report.search),
-    line('查视频', report.view),
-    '「搜索」或「查视频」打叉，说明这个出口被 B 站风控盯上了：在面板里给本插件填一个带 SESSDATA 的 B 站 Cookie 再试。',
-  ].join('\n')
+    report.mode === 'browser'
+      ? '访问方式：经 Browser Rendering（浏览器）'
+      : '访问方式：直接 fetch——Workers 上这样会被 B 站整个拒掉，需要给机器人绑定 Browser Rendering',
+  ]
+  if (report.mode === 'browser') {
+    const from =
+      browser.source === 'adopted' ? '接上了别的消息开好的浏览器' : browser.source === 'launched' ? '这次新开的' : '没拿到浏览器'
+    lines.push(`浏览器会话：${from}；${browser.shared ? '开着的那一个全机器人共用（D1 已接上）' : '没有 D1，每条消息各开各的，连着来会撞限流'}`)
+    lines.push(
+      browser.limits
+        ? `Browser Rendering 额度：今天已用 ${browser.limits.usedSeconds ?? '?'} 秒（免费版每天 ${FREE_BROWSER_SECONDS} 秒，全机器人共用），此刻开着 ${browser.limits.activeSessions} 个浏览器`
+        : 'Browser Rendering 额度：读不到',
+    )
+  }
+  // 经浏览器时把「直接 fetch」的结果摆在旁边，一眼看明白为什么要绕浏览器
+  if (report.direct) lines.push(line('对照：直接 fetch', report.direct))
+  lines.push(line('B 站看到的出口', report.egress), line('Cookie', report.boot), line('搜索', report.search), line('查视频', report.view))
+  if (report.mode === 'fetch') {
+    lines.push('机器人的 wrangler 配置里加上 `[browser] binding = "BROWSER"`，重新部署后再跑一次。')
+  } else if (!report.search.ok || !report.view.ok) {
+    lines.push('经浏览器还是不通：先看上面的额度是不是用完了，过一会儿再试。')
+  }
+  return lines.join('\n')
 }
 
 export default definePlugin<Config>({
   name: 'bili-card',
-  apiVersion: 1,
+  // 4：要有 ctx.browser（机器人 0.6.0 起）。Workers 直接访问 B 站是被拒掉的，没有浏览器绑定这个插件基本干不了活，
+  // 老机器人上不如装的时候就拦下来提示升级；session.isBotAdmin 也是同一批才有的
+  apiVersion: 4,
   displayName: '哔哩哔哩卡片识别',
   description: '自动认出聊天里的哔哩哔哩小程序卡片是哪个视频，回复能直接点开的链接和视频信息；也认 B 站链接和 BV 号',
-  permissions: ['net', 'kv'],
+  permissions: ['net', 'kv', 'db'],
 
   configSchema,
   defaultConfig,
@@ -410,10 +544,17 @@ export default definePlugin<Config>({
     'bili test': {
       description: '探针：测到B站通不通',
       usage: '/bili test',
-      permission: 'bot_admin',
-      async handler({ ctx }) {
+      // QQ 指令面板里只给管理员点
+      panelOnlyAdmin: true,
+      // 权限不写在 permission 上、在这里自己判断：框架对权限不足的命令是静默跳过的，而且「权限不足的子命令也参与最长匹配」，
+      // 连 /bili 都会跟着被丢掉——不在管理员名单里的人发 /bili test，看到的就是彻底没反应，完全不知道为什么（2026-11-29 实际发生过）
+      async handler({ session, ctx }) {
+        if (!session.isBotAdmin) {
+          return '探针只有 Bot 管理员能跑：先发 /sid 查自己的 openid，到面板「设置 → 权限」里加进名单。想看某个视频认不认得，直接发 /bili <链接>'
+        }
         useClient(ctx)
-        return formatProbe(await client.probe())
+        const report = await client.probe()
+        return formatProbe(report, await browserNotes(ctx))
       },
     },
   },
@@ -433,8 +574,17 @@ export default definePlugin<Config>({
       // 和 /bili test 是同一份探针，这里是 JSON 版：贴出来方便别人帮着看
       async handler({ ctx }) {
         useClient(ctx)
-        return Response.json(await client.probe())
+        const report = await client.probe()
+        return Response.json({ ...report, browser: await browserNotes(ctx) })
       },
     },
   ],
+
+  hooks: {
+    // 建那张登记浏览器会话的表。每个版本装完跑一次；平时用之前还会再确认一遍（见 store.ts）。
+    // 没绑 D1 的机器人上这一步会抛，不抛上去：没有 D1 插件照常能用，只是浏览器会话没法在各条消息之间共用
+    async onInstall({ db }) {
+      await ensureSessionTable(db).catch(() => undefined)
+    },
+  },
 })

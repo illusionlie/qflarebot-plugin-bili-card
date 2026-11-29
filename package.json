@@ -1,6 +1,6 @@
 {
   "name": "qflarebot-plugin-bili-card",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "识别 QQ 里的哔哩哔哩小程序卡片：能抠出直链就用直链，否则按标题搜 B 站精确匹配，回复视频链接与信息",
   "license": "MIT",
   "type": "module",

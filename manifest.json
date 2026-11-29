@@ -1,10 +1,11 @@
 {
   "name": "bili-card",
-  "version": "0.1.0",
-  "apiVersion": 1,
+  "version": "0.2.0",
+  "apiVersion": 4,
   "permissions": [
     "net",
-    "kv"
+    "kv",
+    "db"
   ],
   "depends": {},
   "conflicts": [],
@@ -21,7 +22,7 @@
       "name": "bili test",
       "description": "探针：测到B站通不通",
       "usage": "/bili test",
-      "permission": "bot_admin"
+      "panelOnlyAdmin": true
     }
   ],
   "regex": [],
@@ -137,8 +138,16 @@
       "userAgent": {
         "type": "string",
         "title": "User-Agent（可选）",
-        "description": "留空用内置的桌面 Chrome UA。B 站风控认的是「像不像浏览器」，别填成 curl 之类的",
+        "description": "留空用浏览器自己报的那串（抹掉 Headless 字样，平台和版本都对得上）。B 站风控认的是「像不像浏览器」，别填成 curl 之类的",
         "default": ""
+      },
+      "browserIdleSeconds": {
+        "type": "integer",
+        "title": "用完浏览器后再留多少秒",
+        "description": "B 站接口全部经 Cloudflare 的 Browser Rendering 访问。免费版每 20 秒才许新开一个浏览器、每天共 10 分钟时长，而留着的每一秒都算时长。默认留 20 秒：连着来的卡片直接复用、不用等；调小省额度，但隔一小会儿再来的卡片可能要等限流过去才回。机器人有 D1 时开着的浏览器全机器人共用一个，最少按 5 秒留；没有 D1 时每条消息各开各的",
+        "default": 20,
+        "minimum": 0,
+        "maximum": 25
       }
     }
   },
@@ -151,6 +160,7 @@
     "replyOnMiss": false,
     "debugEcho": false,
     "cookie": "",
-    "userAgent": ""
+    "userAgent": "",
+    "browserIdleSeconds": 20
   }
 }
