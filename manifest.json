@@ -1,6 +1,6 @@
 {
   "name": "bili-card",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "apiVersion": 4,
   "permissions": [
     "net",
@@ -108,6 +108,12 @@
         "description": "刷屏的时候看得出机器人是在回哪一条；引用发不出去时会自动改成普通回复",
         "default": true
       },
+      "cover": {
+        "type": "boolean",
+        "title": "回复里带视频封面",
+        "description": "认出来之后，回复文字的同时带上视频封面（同一条消息）。图片不经过机器人：把 B 站的封面地址交给 QQ，由它的服务器自己去拉，不花机器人的流量和浏览器额度",
+        "default": true
+      },
       "cooldownSeconds": {
         "type": "integer",
         "title": "同一个视频多少秒内只回一次",
@@ -156,6 +162,7 @@
     "match": "normal",
     "detail": true,
     "quote": true,
+    "cover": true,
     "cooldownSeconds": 60,
     "replyOnMiss": false,
     "debugEcho": false,

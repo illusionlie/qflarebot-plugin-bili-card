@@ -7,7 +7,7 @@
  * 所以主路径是「拿标题去 B 站搜，再严格比对标题」；卡片里碰巧埋了 BV 号、b23 短链或 QQ 中转页时，直接跟过去拿。
  */
 import { definePlugin } from '@qqbot/sdk'
-import type { EventInput, JsonSchema, PluginContext, Session } from '@qqbot/sdk'
+import type { EventInput, JsonSchema, OutgoingMessage, PluginContext, Session } from '@qqbot/sdk'
 import { isCardLike, readCard, readQuotedCard, type CardInfo } from './card.js'
 import { findBiliRef, type BiliRef } from './links.js'
 import { pickBest, type MatchMode } from './match.js'
@@ -16,6 +16,7 @@ import {
   BILI_BROWSER_BUSY,
   BiliClient,
   BiliError,
+  coverUrl,
   type ProbeReport,
   type ProbeStep,
   type SearchItem,
@@ -33,6 +34,8 @@ export interface Config {
   detail: boolean
   /** 引用那条消息再回复 */
   quote: boolean
+  /** 回复里带不带视频封面（和文字合成一条消息） */
+  cover: boolean
   /** 同一个会话里，同一个视频这么多秒内只回一次；0 = 每次都回 */
   cooldownSeconds: number
   /** 认不出来的时候回一句提示（默认沉默） */
@@ -52,6 +55,7 @@ const defaultConfig: Config = {
   match: 'normal',
   detail: true,
   quote: true,
+  cover: true,
   cooldownSeconds: 60,
   replyOnMiss: false,
   debugEcho: false,
@@ -89,6 +93,14 @@ const configSchema: JsonSchema = {
       type: 'boolean',
       title: '引用那条消息再回复',
       description: '刷屏的时候看得出机器人是在回哪一条；引用发不出去时会自动改成普通回复',
+      default: true,
+    },
+    cover: {
+      type: 'boolean',
+      title: '回复里带视频封面',
+      description:
+        '认出来之后，回复文字的同时带上视频封面（同一条消息）。' +
+        '图片不经过机器人：把 B 站的封面地址交给 QQ，由它的服务器自己去拉，不花机器人的流量和浏览器额度',
       default: true,
     },
     cooldownSeconds: {
@@ -185,6 +197,8 @@ interface VideoSummary {
   duration: number
   pubdate: number
   view: number | null
+  /** 封面的完整 https 地址；拿不到或者认不出来时是空串 */
+  cover: string
 }
 
 interface Resolved {
@@ -204,7 +218,15 @@ interface Resolved {
 type Outcome = { ok: true; resolved: Resolved } | { ok: false; reason: string; detail?: string }
 
 function summaryFromVideo(video: VideoInfo): VideoSummary {
-  return { bvid: video.bvid, title: video.title, owner: video.owner, duration: video.duration, pubdate: video.pubdate, view: video.view }
+  return {
+    bvid: video.bvid,
+    title: video.title,
+    owner: video.owner,
+    duration: video.duration,
+    pubdate: video.pubdate,
+    view: video.view,
+    cover: coverUrl(video.pic),
+  }
 }
 
 function summaryFromItem(item: SearchItem): VideoSummary {
@@ -215,7 +237,13 @@ function summaryFromItem(item: SearchItem): VideoSummary {
     duration: item.duration,
     pubdate: item.pubdate,
     view: item.play,
+    cover: coverUrl(item.pic),
   }
+}
+
+/** 只有 BV 号，别的都没查到 */
+function bareVideo(bvid: string): VideoSummary {
+  return { bvid, title: '', owner: '', duration: 0, pubdate: 0, view: null, cover: '' }
 }
 
 function describeError(err: unknown): string {
@@ -290,11 +318,11 @@ async function resolveByRef(ref: BiliRef): Promise<Outcome> {
   // BV 号已经到手，查详情只是锦上添花：查不到也把链接给出去，别让人空手而归
   try {
     const video = await client.getVideo(bvid)
-    if (!video) return { ok: true, resolved: { video: { bvid, title: '', owner: '', duration: 0, pubdate: 0, view: null }, how: 'link', ties: 1, gone: true } }
+    if (!video) return { ok: true, resolved: { video: bareVideo(bvid), how: 'link', ties: 1, gone: true } }
     return { ok: true, resolved: { video: summaryFromVideo(video), how: 'link', ties: 1 } }
   } catch (err) {
     const { detail } = failure(err)
-    return { ok: true, resolved: { video: { bvid, title: '', owner: '', duration: 0, pubdate: 0, view: null }, how: 'link', ties: 1, note: `链接是准的，但视频信息没查到（${detail}）` } }
+    return { ok: true, resolved: { video: bareVideo(bvid), how: 'link', ties: 1, note: `链接是准的，但视频信息没查到（${detail}）` } }
   }
 }
 
@@ -364,13 +392,53 @@ function inCooldown(session: Session, key: string, seconds: number): boolean {
   return false
 }
 
-/** 引用回复发不出去（卡片消息不一定能被引用）就退回普通回复，别让人什么都收不到 */
-async function send(session: Session, ctx: PluginContext<Config>, text: string): Promise<void> {
-  const first = await session.reply(ctx.config.quote ? { text, quote: true } : text)
-  if (first.ok || !ctx.config.quote) return
-  ctx.logger.debug('bili-card 引用回复失败，改普通回复', { status: first.status, error: first.error, code: first.code })
-  const second = await session.reply(text)
-  if (!second.ok) ctx.logger.warn('bili-card 回复发不出去', { status: second.status, error: second.error, code: second.code })
+/**
+ * 发回复：文字和封面合成一条消息（开了封面、也拿得到的时候）。QQ 的富媒体消息可以带文字，
+ * 框架作者的 wifepicker、jrys 就是 `{ text, image }` 这么发的；图片不经过机器人，只把地址交给 QQ，由它的服务器自己去拉。
+ *
+ * 发不出去就一步步退让，文字一定要送到。次序有讲究：
+ * 1. 完整的（文字 + 封面 + 引用）
+ * 2. 去掉引用，封面留着——有些消息引用不了
+ * 3. 去掉封面，引用留着——QQ 那边可能拉不到图
+ * 4. 只要文字
+ * 「去引用」要排在「去封面」前面：万一是引用发不出去，第二步就把封面丢了的话，封面永远发不出来，还没人发现
+ *
+ * quote 默认跟着配置；命令那种「一问一答」的场合传 false，引用用户自己刚打的命令是多余的
+ */
+async function send(session: Session, ctx: PluginContext<Config>, text: string, cover = '', quote = ctx.config.quote): Promise<void> {
+  // 面板里关了封面就不带
+  if (!ctx.config.cover) cover = ''
+  const attempts: Exclude<OutgoingMessage, string>[] = []
+  const push = (message: Exclude<OutgoingMessage, string>): void => {
+    // 没有封面、或者不引用的时候，有几种写法会重合，重合的只试一次
+    if (!attempts.some((tried) => JSON.stringify(tried) === JSON.stringify(message))) attempts.push(message)
+  }
+  const withCover = (message: { text: string; quote?: true }): Exclude<OutgoingMessage, string> =>
+    cover ? { ...message, image: { url: cover } } : message
+
+  push(withCover({ text, ...(quote ? { quote: true } : {}) }))
+  push(withCover({ text }))
+  if (quote) push({ text, quote: true })
+  push({ text })
+
+  const failures: Array<{ status: number; error?: string; code?: number }> = []
+  let result = await session.reply(attempts[0]!)
+  for (const next of attempts.slice(1)) {
+    if (result.ok) break
+    failures.push({ status: result.status, error: result.error, code: result.code })
+    result = await session.reply(next)
+  }
+  if (!result.ok) {
+    ctx.logger.warn('bili-card 回复发不出去', { status: result.status, error: result.error, code: result.code, attempts: attempts.length })
+    return
+  }
+  const delivered = attempts[failures.length]!
+  // 引用被去掉了：只是少了个样式，照旧只记 debug
+  if (quote && !('quote' in delivered)) {
+    ctx.logger.debug('bili-card 引用回复失败，改普通回复', { status: failures[0]?.status, error: failures[0]?.error, code: failures[0]?.code })
+  }
+  // 封面被去掉了：值得让人在日志里看得见。QQ 返回的错误码就在 failures 里（850026 = 平台没拉到图）
+  if (cover && !('image' in delivered)) ctx.logger.info('bili-card 封面发不出去，改只发文字', { cover, failures })
 }
 
 async function answer(
@@ -386,7 +454,7 @@ async function answer(
     return
   }
   ctx.logger.info('bili-card 认出来了', { ...fields, how: outcome.resolved.how, bvid: outcome.resolved.video.bvid, ties: outcome.resolved.ties })
-  await send(session, ctx, formatReply(outcome.resolved, fallbackTitle, ctx.config))
+  await send(session, ctx, formatReply(outcome.resolved, fallbackTitle, ctx.config), outcome.resolved.video.cover)
 }
 
 /** 调试回显：把这次收到的原始数据贴回聊天里，用来对照真实卡片长什么样 */
@@ -438,12 +506,14 @@ async function onMessage({ session, ctx }: EventInput<Config>): Promise<void> {
   }
 }
 
-/** /bili <标题>：没有卡片标题可比对，直接取 B 站排在最前面的那个 */
-async function searchByKeyword(keyword: string, config: Config): Promise<string> {
+/** /bili <标题>：没有卡片标题可比对，直接取 B 站排在最前面的那个。回 string = 只回这一句文字；回 undefined = 已经自己发过了（文字 + 封面） */
+async function searchByKeyword(session: Session, ctx: PluginContext<Config>, keyword: string): Promise<string | undefined> {
   try {
     const top = (await client.search(keyword.slice(0, 100)))[0]
     if (!top) return `B 站没搜到「${keyword}」`
-    return formatReply({ video: summaryFromItem(top), how: 'command', ties: 1 }, '', config)
+    const video = summaryFromItem(top)
+    await send(session, ctx, formatReply({ video, how: 'command', ties: 1 }, '', ctx.config), video.cover, false)
+    return undefined
   } catch (err) {
     return `❌ 查询 B 站失败：${describeError(err)}`
   }
@@ -533,10 +603,13 @@ export default definePlugin<Config>({
         }
         if (ref !== null) {
           const outcome = await resolveByRef(ref)
-          return outcome.ok ? formatReply(outcome.resolved, '', config) : `❌ ${outcome.reason}`
+          if (!outcome.ok) return `❌ ${outcome.reason}`
+          // 自己发、不靠返回值：带封面的消息发不出去时得有退路（QQ 拉不到图就只发文字），send 里管这件事
+          await send(session, ctx, formatReply(outcome.resolved, '', config), outcome.resolved.video.cover, false)
+          return undefined
         }
         if (!arg) return '把 B 站链接、BV 号或视频标题发我；或者引用一张哔哩哔哩卡片再发 /bili'
-        return searchByKeyword(arg, config)
+        return searchByKeyword(session, ctx, arg)
       },
     },
 

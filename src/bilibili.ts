@@ -9,7 +9,10 @@
  * - 被拦之后 IP 会「发热」，十几分钟内匿名请求都过不了——所以被拦后要退避，别接着敲；
  * - 实在不行退到不签名的综合搜索 `search/all/v2`（实测裸请求头 18/18）。
  *
- * Cloudflare 的真实出口没测过：装上之后先跑一次 probe()，别假设它一定通。
+ *
+ * 以上是直接请求那一套，现在只在开发机上用得着：2026-11-29 实测，从 Cloudflare Worker 里直接请求 B 站，
+ * 任何接口都回 412，换 UA、带 Cookie 都没用。所以绑了 Browser Rendering 时全部走浏览器页面（见 browser.ts），
+ * 这里的签名、buvid 只留给「没有浏览器绑定」的场合兜底。装上之后先跑一次 probe()，别假设它一定通。
  */
 import type { Logger, ScopedKV } from '@qqbot/sdk'
 import type { JsonPage, PageOpener } from './browser.js'
@@ -296,6 +299,24 @@ export function parseCookie(input: string): CookiePair[] {
     const index = pair.indexOf('=')
     return index > 0 ? [pair.slice(0, index).trim(), pair.slice(index + 1).trim()] : ['', '']
   })
+}
+
+/**
+ * 接口给的封面地址（`//i0.hdslb.com/bfs/archive/…jpg`，偶有带缩略图后缀的 `…jpg@480w_270h.png`）整理成
+ * 一个完整的 https 地址，交给 QQ 去拉图；认不出来的回空串，调用方就不发封面。
+ * 缩略图后缀去掉就是原图：那张图只是图床按需缩出来的，原图一直都在，发原图清楚
+ */
+export function coverUrl(pic: string): string {
+  let url = pic.trim()
+  if (url.startsWith('//')) url = `https:${url}`
+  else if (url.startsWith('http://')) url = `https://${url.slice('http://'.length)}`
+  const match = /^https:\/\/([^\s/?#]+)(\S*)$/i.exec(url)
+  if (!match) return ''
+  const host = match[1]!.toLowerCase()
+  const path = match[2]!
+  // `@` 只在 B 站图床上是「处理后缀」，别的域名上可能是文件名的一部分，不动
+  const cut = host === 'hdslb.com' || host.endsWith('.hdslb.com') ? path.indexOf('@') : -1
+  return `https://${host}${cut < 0 ? path : path.slice(0, cut)}`
 }
 
 async function discard(response: Response): Promise<void> {

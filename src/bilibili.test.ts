@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createMemoryKV } from '@qqbot/sdk/testing'
 import type { ScopedKV } from '@qqbot/sdk'
 import type { PageOpener } from './browser.js'
-import { BiliClient, BiliError, parseCookie, type Fetcher } from './bilibili.js'
+import { BiliClient, BiliError, coverUrl, parseCookie, type Fetcher } from './bilibili.js'
 import { md5 } from './md5.js'
 
 const IMG_URL = 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png'
@@ -458,6 +458,32 @@ describe('BiliClient.probe', () => {
     expect(report.search).toMatchObject({ ok: false })
     expect(String(report.search.error)).toContain('412')
     expect(report.view.ok).toBe(true)
+  })
+})
+
+describe('coverUrl', () => {
+  it('接口给封面是协议相对地址，补成 https；主机名不动', () => {
+    // 2026-12-05 实测 search/all/v2 和 view 给的两种形态
+    expect(coverUrl('//i1.hdslb.com/bfs/archive/5242750857121e05146d5d5b13a47a2a6dd36e98.jpg')).toBe(
+      'https://i1.hdslb.com/bfs/archive/5242750857121e05146d5d5b13a47a2a6dd36e98.jpg',
+    )
+    expect(coverUrl('https://i0.hdslb.com/bfs/archive/transparent.png')).toBe('https://i0.hdslb.com/bfs/archive/transparent.png')
+    expect(coverUrl('http://i2.hdslb.com/bfs/archive/abc.jpg')).toBe('https://i2.hdslb.com/bfs/archive/abc.jpg')
+  })
+
+  it('带缩略图后缀的去掉后缀取原图；别的域名上的 @ 不动', () => {
+    expect(coverUrl('//i1.hdslb.com/bfs/archive/abc.jpg@480w_270h.png')).toBe('https://i1.hdslb.com/bfs/archive/abc.jpg')
+    expect(coverUrl('https://i0.hdslb.com/bfs/new_dyn/abc.png@518w.webp')).toBe('https://i0.hdslb.com/bfs/new_dyn/abc.png')
+    expect(coverUrl('https://img.example.com/a@2x.jpg')).toBe('https://img.example.com/a@2x.jpg')
+  })
+
+  it('空着、不是地址、不是 http 的 → 空串，宁可不发', () => {
+    expect(coverUrl('')).toBe('')
+    expect(coverUrl('   ')).toBe('')
+    expect(coverUrl('/bfs/archive/abc.jpg')).toBe('')
+    expect(coverUrl('javascript:alert(1)')).toBe('')
+    expect(coverUrl('data:image/png;base64,AAAA')).toBe('')
+    expect(coverUrl('https://')).toBe('')
   })
 })
 

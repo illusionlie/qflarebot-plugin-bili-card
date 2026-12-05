@@ -92,6 +92,10 @@ const VIDEO_ROW = {
   play: 18482,
 }
 const OTHER_ROW = { ...VIDEO_ROW, bvid: 'BV1GJ411x7h7', title: '某某日常 第2话' }
+/** 搜索结果给的封面地址。接口里是协议相对地址、还带缩略图后缀，发出去的是原图的完整地址 */
+const COVER_URL = 'https://i1.hdslb.com/bfs/archive/abc.jpg'
+/** view 接口给的封面（不带后缀） */
+const COVER_FROM_VIEW = 'https://i0.hdslb.com/bfs/archive/abc.jpg'
 const VIDEO_RESULT = {
   code: 0,
   data: {
@@ -186,23 +190,130 @@ afterEach(() => {
 })
 
 describe('事件：卡片', () => {
-  it('群全量消息里的卡片 → 按标题搜 → 引用回复标题、UP、时长、播放量和链接', async () => {
+  it('群全量消息里的卡片 → 按标题搜 → 引用回复标题、UP、时长、播放量和链接，同一条消息里带封面', async () => {
     const urls = network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
     const session = await fire('qq.group.message', { targetId: 'g-card', raw: textCard(), refIndex: 'REFIDX_abc==' })
+    // 文字和封面合成一条（和框架作者的 wifepicker、jrys 一个写法），不是两条消息；图片只把地址交给 QQ，机器人不下载
     expect(session.replies).toEqual([
       {
         quote: true,
         text: `🎬 ${TITLE}\nUP：UP主｜4:06｜2020-07-29｜1.8万播放\n🔗 https://www.bilibili.com/video/BV1xx411c7mD`,
+        image: { url: COVER_URL },
       },
     ])
     // 搜中就直接用搜索结果，不再查 view
     expect(urls.some((url) => url.startsWith(VIEW))).toBe(false)
+    expect(urls.some((url) => url.includes('hdslb.com'))).toBe(false)
   })
 
-  it('关掉详情和引用后只回标题和链接', async () => {
+  it('关掉详情、引用和封面后只回标题和链接', async () => {
     network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
-    const session = await fire('qq.group.message', { targetId: 'g-plain', raw: textCard() }, { detail: false, quote: false })
-    expect(session.replies).toEqual([`🎬 ${TITLE}\n🔗 https://www.bilibili.com/video/BV1xx411c7mD`])
+    const session = await fire('qq.group.message', { targetId: 'g-plain', raw: textCard() }, { detail: false, quote: false, cover: false })
+    expect(session.replies).toEqual([{ text: `🎬 ${TITLE}\n🔗 https://www.bilibili.com/video/BV1xx411c7mD` }])
+  })
+
+  it('封面发不出去（QQ 没拉到图）：引用留着，改只发文字；日志里带着 QQ 的错误码', async () => {
+    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
+    const rule = normalizePlugin(plugin).events.find((item) => item.event.includes('qq.group.message'))!
+    const session = createMockSession({ event: 'qq.group.message', targetId: 'g-cover-fail', content: '', atMe: false, raw: textCard() })
+    const original = session.reply.bind(session)
+    const failed: unknown[] = []
+    session.reply = async (message) => {
+      if (typeof message !== 'string' && message.image) {
+        failed.push(message)
+        return { ok: false, status: 200, error: '上传富媒体失败', code: 850026, raw: null }
+      }
+      return original(message)
+    }
+    const logs: unknown[] = []
+    const ctx = createMockContext(plugin)
+    ctx.logger.info = (message: string, fields?: unknown) => {
+      logs.push({ message, fields })
+    }
+    await deliverReply(session, await rule.handler({ session, ctx }))
+    // 试了「带引用带封面」「不引用带封面」两次都不行，第三次只发文字、引用照带
+    expect(failed).toEqual([
+      { quote: true, text: expect.stringContaining(`🎬 ${TITLE}`), image: { url: COVER_URL } },
+      { text: expect.stringContaining(`🎬 ${TITLE}`), image: { url: COVER_URL } },
+    ])
+    expect(session.replies).toHaveLength(1)
+    expect(session.replies[0]).toMatchObject({ quote: true, text: expect.stringContaining('🔗 https://www.bilibili.com/video/BV1xx411c7mD') })
+    expect(logs).toHaveLength(2)
+    expect(logs[1]).toEqual({
+      message: 'bili-card 封面发不出去，改只发文字',
+      fields: {
+        cover: COVER_URL,
+        failures: [
+          { status: 200, error: '上传富媒体失败', code: 850026 },
+          { status: 200, error: '上传富媒体失败', code: 850026 },
+        ],
+      },
+    })
+  })
+
+  it('引用发不出去：先去掉引用、封面留着，第二次就成了', async () => {
+    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
+    const rule = normalizePlugin(plugin).events.find((item) => item.event.includes('qq.group.message'))!
+    const session = createMockSession({ event: 'qq.group.message', targetId: 'g-quote-fail', content: '', atMe: false, raw: textCard(), refIndex: 'REFIDX_x==' })
+    const calls: unknown[] = []
+    session.reply = async (message) => {
+      calls.push(message)
+      // 带引用的发不出去（卡片消息不一定能被引用）；不带引用的照常
+      return typeof message === 'string' || !message.quote ? { ok: true, status: 200, raw: {} } : { ok: false, status: 400, error: '不支持引用卡片', raw: null }
+    }
+    const ctx = createMockContext(plugin)
+    await deliverReply(session, await rule.handler({ session, ctx }))
+    // 封面不能跟着引用一起被丢掉：去引用排在去封面前面
+    expect(calls).toEqual([
+      { quote: true, text: expect.stringContaining('https://www.bilibili.com/video/BV1xx411c7mD'), image: { url: COVER_URL } },
+      { text: expect.stringContaining('https://www.bilibili.com/video/BV1xx411c7mD'), image: { url: COVER_URL } },
+    ])
+  })
+
+  it('引用和封面都发不出去：一步步退到只要文字，别让人什么都收不到', async () => {
+    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
+    const rule = normalizePlugin(plugin).events.find((item) => item.event.includes('qq.group.message'))!
+    const session = createMockSession({ event: 'qq.group.message', targetId: 'g-both-fail', content: '', atMe: false, raw: textCard(), refIndex: 'REFIDX_x==' })
+    const calls: unknown[] = []
+    session.reply = async (message) => {
+      calls.push(message)
+      // 既不引用、也不带封面的才发得出去
+      const bare = typeof message === 'string' || (!message.quote && !message.image)
+      return bare ? { ok: true, status: 200, raw: {} } : { ok: false, status: 400, error: '发不出去', raw: null }
+    }
+    const ctx = createMockContext(plugin)
+    await deliverReply(session, await rule.handler({ session, ctx }))
+    expect(calls).toHaveLength(4)
+    expect(calls[3]).toEqual({ text: expect.stringContaining('🔗 https://www.bilibili.com/video/BV1xx411c7mD') })
+  })
+
+  it('什么形状都发不出去：记一条 warn，不抛错', async () => {
+    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
+    const rule = normalizePlugin(plugin).events.find((item) => item.event.includes('qq.group.message'))!
+    const session = createMockSession({ event: 'qq.group.message', targetId: 'g-all-fail', content: '', atMe: false, raw: textCard() })
+    let calls = 0
+    session.reply = async () => {
+      calls += 1
+      return { ok: false, status: 500, error: '服务器开小差', raw: null }
+    }
+    const warnings: unknown[] = []
+    const ctx = createMockContext(plugin)
+    ctx.logger.warn = (message: string, fields?: unknown) => {
+      warnings.push({ message, fields })
+    }
+    await deliverReply(session, await rule.handler({ session, ctx }))
+    expect(calls).toBe(4)
+    expect(warnings).toEqual([{ message: 'bili-card 回复发不出去', fields: { status: 500, error: '服务器开小差', code: undefined, attempts: 4 } }])
+  })
+
+  it('接口没给封面、或者给了个认不出来的地址：只回文字', async () => {
+    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? json({ code: 0, data: { result: [{ ...VIDEO_ROW, pic: 'javascript:alert(1)' }] } }) : undefined))
+    const weird = await fire('qq.group.message', { targetId: 'g-cover-weird', raw: textCard() })
+    expect(weird.replies).toEqual([{ quote: true, text: expect.stringContaining(`🎬 ${TITLE}`) }])
+
+    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? json({ code: 0, data: { result: [{ ...VIDEO_ROW, pic: '' }] } }) : undefined))
+    const none = await fire('qq.group.message', { targetId: 'g-cover-none', raw: textCard() })
+    expect(none.replies).toEqual([{ quote: true, text: expect.stringContaining(`🎬 ${TITLE}`) }])
   })
 
   it('卡片里埋了 b23 短链：跟 302 拿 BV 号再查 view，不走搜索', async () => {
@@ -218,7 +329,8 @@ describe('事件：卡片', () => {
       ark_data: { ark_type: 'miniapp', fields: { title: TITLE, source: '哔哩哔哩', qqdocurl: 'https://b23.tv/2PFeKuq?share_source=qq' } },
     }
     const session = await fire('qq.group.message', { targetId: 'g-b23', raw })
-    expect(session.replies[0]).toMatchObject({ quote: true, text: expect.stringContaining(`🎬 ${TITLE}\nUP：UP主｜4:06`) })
+    // 封面取的是 view 接口给的那个
+    expect(session.replies).toEqual([{ quote: true, text: expect.stringContaining(`🎬 ${TITLE}\nUP：UP主｜4:06`), image: { url: COVER_FROM_VIEW } }])
     expect(urls.some((url) => url.startsWith(SIGNED))).toBe(false)
   })
 
@@ -245,6 +357,7 @@ describe('事件：卡片', () => {
 
     await fire('qq.group.message', { targetId: 'g-nocool', raw: textCard() }, { cooldownSeconds: 0 })
     const everyTime = await fire('qq.group.message', { targetId: 'g-nocool', raw: textCard() }, { cooldownSeconds: 0 })
+    // 文字和封面是同一条消息
     expect(everyTime.replies).toHaveLength(1)
   })
 
@@ -293,25 +406,10 @@ describe('事件：链接与引用', () => {
       group_openid: 'GROUP_1',
     }
     const asked = await fire('qq.group.message', { targetId: 'g-quote', content: '这是什么视频', atMe: true, raw: quoted })
-    expect(asked.replies).toMatchObject([{ quote: true, text: expect.stringContaining('BV1xx411c7mD') }])
+    expect(asked.replies).toMatchObject([{ quote: true, text: expect.stringContaining('BV1xx411c7mD'), image: { url: COVER_URL } }])
 
     const chatter = await fire('qq.group.message', { targetId: 'g-quote-2', content: '笑死', atMe: false, raw: quoted })
     expect(chatter.replies).toEqual([])
-  })
-
-  it('引用回复发不出去时改用普通回复，保证对方收得到', async () => {
-    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
-    const rule = normalizePlugin(plugin).events.find((item) => item.event.includes('qq.group.message'))!
-    const session = createMockSession({ event: 'qq.group.message', targetId: 'g-quote-fail', content: '', atMe: false, raw: textCard(), refIndex: 'REFIDX_x==' })
-    const calls: unknown[] = []
-    session.reply = async (message) => {
-      calls.push(message)
-      return typeof message === 'string' ? { ok: true, status: 200, raw: {} } : { ok: false, status: 400, error: '不支持引用卡片', raw: null }
-    }
-    const ctx = createMockContext(plugin)
-    await deliverReply(session, await rule.handler({ session, ctx }))
-    expect(calls).toHaveLength(2)
-    expect(calls[1]).toEqual(expect.stringContaining('https://www.bilibili.com/video/BV1xx411c7mD'))
   })
 })
 
@@ -324,8 +422,8 @@ describe('事件：调试回显', () => {
     expect(echoed).toContain('source: 哔哩哔哩')
     expect(echoed).toContain('auth_token=<已隐去>')
     expect(echoed).not.toContain('SECRET_TOKEN_abc')
-    // 正常的回复照发
-    expect(session.replies.at(-1)).toEqual(expect.stringContaining('🔗 https://www.bilibili.com/video/BV1xx411c7mD'))
+    // 正常的回复照发：最后一条是「文字 + 封面」
+    expect(session.replies.at(-1)).toMatchObject({ text: expect.stringContaining('🔗 https://www.bilibili.com/video/BV1xx411c7mD'), image: { url: COVER_URL } })
   })
 
   it('没认出的卡片也回显，方便对照真实样子校准', async () => {
@@ -336,16 +434,31 @@ describe('事件：调试回显', () => {
 })
 
 describe('命令', () => {
-  it('/bili <BV号> 直接认', async () => {
+  it('/bili <BV号> 直接认：文字和封面一条消息，不引用命令本身', async () => {
     network((url) => bootstrap(url) ?? (url.startsWith(VIEW) ? json(VIDEO_RESULT) : undefined))
     const session = await runCommand(plugin, 'bili', 'BV1xx411c7mD')
-    expect(session.replies).toEqual([expect.stringContaining('🔗 https://www.bilibili.com/video/BV1xx411c7mD')])
+    expect(session.replies).toEqual([{ text: expect.stringContaining('🔗 https://www.bilibili.com/video/BV1xx411c7mD'), image: { url: COVER_FROM_VIEW } }])
   })
 
   it('/bili <标题> 取 B 站排第一的', async () => {
     network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
     const session = await runCommand(plugin, 'b站', 'never gonna give you up')
-    expect(session.replies).toEqual([`🎬 ${TITLE}\nUP：UP主｜4:06｜2020-07-29｜1.8万播放\n🔗 https://www.bilibili.com/video/BV1xx411c7mD`])
+    expect(session.replies).toEqual([{ text: `🎬 ${TITLE}\nUP：UP主｜4:06｜2020-07-29｜1.8万播放\n🔗 https://www.bilibili.com/video/BV1xx411c7mD`, image: { url: COVER_URL } }])
+  })
+
+  it('/bili 拉不到封面：退到只发文字', async () => {
+    network((url) => bootstrap(url) ?? (url.startsWith(SIGNED) ? searchHit() : undefined))
+    const command = normalizePlugin(plugin).commands.find((item) => item.name === 'bili')!
+    const session = createMockSession({ content: '/bili never gonna give you up' })
+    const original = session.reply.bind(session)
+    session.reply = async (message) =>
+      typeof message !== 'string' && message.image ? { ok: false, status: 200, error: '上传富媒体失败', code: 850026, raw: null } : original(message)
+    const ctx = createMockContext(plugin)
+    await deliverReply(
+      session,
+      await command.handler({ session, ctx, command: 'bili', args: ['never gonna give you up'], argText: 'never gonna give you up' }),
+    )
+    expect(session.replies).toEqual([{ text: expect.stringContaining('🔗 https://www.bilibili.com/video/BV1xx411c7mD') }])
   })
 
   it('/bili 不带参数、也没引用卡片 → 用法提示；引用了卡片 → 交给事件处理器，不重复回', async () => {
@@ -411,7 +524,7 @@ describe('Browser Rendering 模式', () => {
     const urls = network(noDirectFetch)
     fakeBrowser.respond = (url) => (url === SPI ? spiPage : url.startsWith(ALL) ? allPage : { code: -1 })
     const session = await fire('qq.group.message', { targetId: 'g-browser', raw: textCard() }, {}, true)
-    expect(session.replies).toEqual([{ quote: true, text: expect.stringContaining(`🎬 ${TITLE}\nUP：UP主｜4:06`) }])
+    expect(session.replies).toEqual([{ quote: true, text: expect.stringContaining(`🎬 ${TITLE}\nUP：UP主｜4:06`), image: { url: COVER_URL } }])
     expect(fakeBrowser.opened).toEqual([SPI, `${ALL}?keyword=${encodeURIComponent(TITLE)}`])
     // 用完（这里设成不留空闲）就把浏览器关掉
     expect(fakeBrowser).toMatchObject({ sessions: 1, shuts: 1 })
@@ -499,7 +612,8 @@ describe('Browser Rendering 模式', () => {
       true,
     )
     expect(session.replies).toHaveLength(1)
-    const reply = String(session.replies[0])
+    // 没有视频信息，也就没有封面：只有文字
+    const reply = String((session.replies[0] as { text: string }).text)
     expect(reply).toContain(`🎬 ${TITLE}`)
     expect(reply).toContain('🔗 https://www.bilibili.com/video/BV1xx411c7mD')
     expect(reply).toContain('链接是准的，但视频信息没查到')
